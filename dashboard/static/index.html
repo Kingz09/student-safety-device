@@ -491,7 +491,9 @@
       <h2>
         <span>Admin Console — Live User Tracking &amp; Received Alerts</span>
         <div class="row">
-          <span id="adminSessionTimer" style="font-size:0.78rem;color:#34d399;margin-right:4px;">Session: 5m 00s</span>
+          <span id="adminSessionTimer" style="font-size:0.78rem;color:#34d399;margin-right:4px;">Session: 30m 00s</span>
+          <button id="btnAdminRingToggle" class="btn ok" onclick="toggleAdminRing()">Ring: ON</button>
+          <button class="btn" onclick="testAdminRing()">Test Ring</button>
           <button class="btn" onclick="clearResolved()">Clear Resolved</button>
           <button class="btn danger" onclick="logoutAdmin()">Lock Admin</button>
           <button class="btn primary" onclick="switchView('device')">Back to Device View</button>
@@ -514,21 +516,6 @@
         </div>
       </div>
     </section>
-
-    <section class="card col-12">
-      <h2>
-        <span>Physical ESP32 USB Serial Receiver (115200 baud)</span>
-        <span id="serialBadge" style="font-size:0.75rem;color:var(--muted);">DISCONNECTED</span>
-      </h2>
-      <div class="row" style="margin-bottom:10px;">
-        <select id="selPortAdmin" style="width:240px;"></select>
-        <button class="btn primary" onclick="connectSerial('selPortAdmin')">Connect ESP32</button>
-        <button class="btn" onclick="disconnectSerial()">Disconnect</button>
-        <input type="text" id="inpSerialCmd" placeholder="Send serial command to ESP32 (e.g. STATUS, HELP)" style="flex:1;" onkeydown="if(event.key==='Enter')sendSerialCmd()" />
-        <button class="btn" onclick="sendSerialCmd()">Send</button>
-      </div>
-      <div id="serialLogBox" class="log-box" style="height:150px;"></div>
-    </section>
     </div>
   </main>
 
@@ -538,7 +525,14 @@
     let profileDirty = false;
     let ws = null;
     let geoWatchId = null;
-    let adminToken = sessionStorage.getItem('adminToken') || '';
+    let adminToken = localStorage.getItem('adminToken') || '';
+    let adminExpiresAtMs = 0;
+    let adminRingEnabled = localStorage.getItem('adminRingEnabled') !== 'false';
+    let audioCtx = null;
+    let ringIntervalId = null;
+    let prevUnreadCount = 0;
+    let titleFlashId = null;
+    const BASE_TITLE = document.title;
 
     const panicBtn = document.getElementById('panicBtn');
     const holdBar = document.getElementById('holdBar');
@@ -546,6 +540,93 @@
     ['inpName', 'inpStudentId', 'inpNote'].forEach(id => {
       document.getElementById(id).addEventListener('input', () => { profileDirty = true; });
     });
+
+    function ensureAudioCtx() {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return null;
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      return audioCtx;
+    }
+
+    function playRingChime() {
+      const ctx = ensureAudioCtx();
+      if (!ctx || ctx.state !== 'running') return;
+      const now = ctx.currentTime;
+      // Two-tone pulsing security ring (880 Hz -> 660 Hz -> 880 Hz)
+      const notes = [
+        { freq: 880, start: 0.0, dur: 0.16 },
+        { freq: 660, start: 0.18, dur: 0.16 },
+        { freq: 880, start: 0.36, dur: 0.22 }
+      ];
+      notes.forEach(n => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(n.freq, now + n.start);
+        gain.gain.setValueAtTime(0.001, now + n.start);
+        gain.gain.exponentialRampToValueAtTime(0.28, now + n.start + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + n.start + n.dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + n.start);
+        osc.stop(now + n.start + n.dur + 0.02);
+      });
+    }
+
+    function startAdminRing() {
+      if (!adminRingEnabled || ringIntervalId !== null) return;
+      playRingChime();
+      ringIntervalId = setInterval(() => {
+        if (!adminRingEnabled) {
+          stopAdminRing();
+          return;
+        }
+        playRingChime();
+      }, 2000);
+    }
+
+    function stopAdminRing() {
+      if (ringIntervalId !== null) {
+        clearInterval(ringIntervalId);
+        ringIntervalId = null;
+      }
+      if (titleFlashId !== null) {
+        clearInterval(titleFlashId);
+        titleFlashId = null;
+      }
+      document.title = BASE_TITLE;
+    }
+
+    function syncRingButton() {
+      const btn = document.getElementById('btnAdminRingToggle');
+      if (!btn) return;
+      btn.textContent = adminRingEnabled ? 'Ring: ON' : 'Ring: MUTED';
+      btn.className = adminRingEnabled ? 'btn ok' : 'btn';
+    }
+
+    function toggleAdminRing() {
+      ensureAudioCtx();
+      adminRingEnabled = !adminRingEnabled;
+      localStorage.setItem('adminRingEnabled', String(adminRingEnabled));
+      syncRingButton();
+      if (!adminRingEnabled) {
+        stopAdminRing();
+      } else if (prevUnreadCount > 0 && adminToken) {
+        startAdminRing();
+      }
+    }
+
+    function testAdminRing() {
+      ensureAudioCtx();
+      playRingChime();
+    }
+
+    document.addEventListener('pointerdown', () => {
+      ensureAudioCtx();
+    }, { passive: true });
 
     function switchView(view) {
       const isAdmin = view === 'admin';
@@ -698,7 +779,8 @@
       const data = await res.json();
       if (res.status === 401) {
         adminToken = '';
-        sessionStorage.removeItem('adminToken');
+        adminExpiresAtMs = 0;
+        localStorage.removeItem('adminToken');
         throw new Error(data.detail || 'Unauthorized');
       }
       if (!res.ok) {
@@ -708,6 +790,7 @@
     }
 
     async function loginAdmin() {
+      ensureAudioCtx();
       const pwdEl = document.getElementById('inpAdminPwd');
       const errEl = document.getElementById('adminAuthErr');
       errEl.textContent = '';
@@ -723,7 +806,7 @@
           return;
         }
         adminToken = data.token;
-        sessionStorage.setItem('adminToken', adminToken);
+        localStorage.setItem('adminToken', adminToken);
         pwdEl.value = '';
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'admin_auth', token: adminToken }));
@@ -735,11 +818,13 @@
     }
 
     async function logoutAdmin() {
+      stopAdminRing();
       try {
         await api('/api/admin/logout', 'POST');
       } catch (e) {}
       adminToken = '';
-      sessionStorage.removeItem('adminToken');
+      adminExpiresAtMs = 0;
+      localStorage.removeItem('adminToken');
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'admin_auth', token: '' }));
       }
@@ -853,21 +938,37 @@
         const isLocked = dev.admin.locked !== false || !adminToken;
         if (dev.admin.locked && adminToken) {
           adminToken = '';
-          sessionStorage.removeItem('adminToken');
+          adminExpiresAtMs = 0;
+          localStorage.removeItem('adminToken');
           if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'admin_auth', token: '' }));
           }
-          document.getElementById('adminAuthErr').textContent = 'Admin session expired (5 min). Enter password to unlock.';
+          document.getElementById('adminAuthErr').textContent = 'Admin session expired (30 min). Enter password to unlock.';
         }
-        const timerEl = document.getElementById('adminSessionTimer');
         if (!isLocked && dev.admin.session_remaining_s > 0) {
-          const s = dev.admin.session_remaining_s;
-          const m = Math.floor(s / 60);
-          const rem = s % 60;
-          timerEl.textContent = `Session: ${m}m ${String(rem).padStart(2, '0')}s`;
+          adminExpiresAtMs = Date.now() + dev.admin.session_remaining_s * 1000;
+          updateSessionTimer();
         }
         document.getElementById('adminLockCard').classList.toggle('hidden', !isLocked);
         document.getElementById('adminContentWrap').classList.toggle('hidden', isLocked);
+
+        if (!isLocked && unread > 0) {
+          if (adminRingEnabled) {
+            startAdminRing();
+          }
+          if (titleFlashId === null) {
+            let toggleTitle = false;
+            titleFlashId = setInterval(() => {
+              toggleTitle = !toggleTitle;
+              document.title = toggleTitle
+                ? `EMERGENCY ALERT (${unread}) — Admin`
+                : BASE_TITLE;
+            }, 900);
+          }
+        } else {
+          stopAdminRing();
+        }
+        prevUnreadCount = unread;
 
         const alerts = dev.admin.alerts || [];
         const listEl = document.getElementById('adminAlertsList');
@@ -909,33 +1010,27 @@
       }
 
       if (ser) {
-        const sBadge = document.getElementById('serialBadge');
-        if (ser.connected) {
-          sBadge.textContent = `CONNECTED (${ser.port}) · ${ser.last_status}`;
-          sBadge.style.color = '#34d399';
-        } else {
-          sBadge.textContent = 'DISCONNECTED';
-          sBadge.style.color = 'var(--muted)';
-        }
-
         const ports = ser.available_ports || [];
         const optionsHtml = ports.length
           ? ports.map(p => `<option value="${esc(p.device)}">${esc(p.device)} — ${esc(p.description)}</option>`).join('')
           : '<option value="">No COM ports detected</option>';
 
-        ['selPortDev', 'selPortAdmin'].forEach(id => {
-          const sel = document.getElementById(id);
+        const sel = document.getElementById('selPortDev');
+        if (sel) {
           const prev = sel.value;
           sel.innerHTML = optionsHtml;
           if (prev && ports.some(p => p.device === prev)) sel.value = prev;
-        });
-
-        const sBox = document.getElementById('serialLogBox');
-        sBox.innerHTML = (ser.logs || []).map(l =>
-          `<div class="log-line"><span class="log-time">[${esc(l.time)}]</span>${esc(l.text)}</div>`
-        ).join('');
-        sBox.scrollTop = sBox.scrollHeight;
+        }
       }
+    }
+
+    function updateSessionTimer() {
+      const timerEl = document.getElementById('adminSessionTimer');
+      if (!adminToken || adminExpiresAtMs <= 0) return;
+      const s = Math.max(0, Math.floor((adminExpiresAtMs - Date.now()) / 1000));
+      const m = Math.floor(s / 60);
+      const rem = s % 60;
+      timerEl.textContent = `Session: ${m}m ${String(rem).padStart(2, '0')}s`;
     }
 
     async function fallbackPoll() {
@@ -945,9 +1040,11 @@
       } catch (e) {}
     }
 
+    syncRingButton();
     connectWebSocket();
     fallbackPoll();
     setInterval(fallbackPoll, 3000);
+    setInterval(updateSessionTimer, 1000);
   </script>
 </body>
 </html>

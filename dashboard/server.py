@@ -10,6 +10,7 @@ Supports three real-time location sources (zero simulated coordinates):
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import os
@@ -39,29 +40,56 @@ GPS_TIMEOUT_S = 30.0
 BUZZER_TIMEOUT_S = 60.0
 LIVE_FIX_STALE_S = 15.0
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "1234")
-ADMIN_SESSION_TTL_S = 300.0  # 5 minutes
+ADMIN_SESSION_TTL_S = 1800.0  # 30 minutes
+ADMIN_TOKEN_SECRET = (
+    os.environ.get("ADMIN_TOKEN_SECRET")
+    or hashlib.sha256(f"student-safety-admin:{ADMIN_PASSWORD}".encode("utf-8")).hexdigest()
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 _main_loop: Optional[asyncio.AbstractEventLoop] = None
 _ws_clients: Dict[WebSocket, Optional[str]] = {}
 _ws_lock = threading.Lock()
-_admin_tokens: Dict[str, float] = {}
+_revoked_tokens: Set[str] = set()
 _auth_lock = threading.Lock()
+
+
+def create_admin_token() -> tuple[str, int]:
+    exp = int(time.time() + ADMIN_SESSION_TTL_S)
+    nonce = secrets.token_hex(12)
+    payload = f"{exp}.{nonce}"
+    sig = hmac.new(
+        ADMIN_TOKEN_SECRET.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{payload}.{sig}", int(ADMIN_SESSION_TTL_S)
 
 
 def admin_token_remaining_s(token: Optional[str]) -> int:
     if not token:
         return 0
-    now = time.time()
     with _auth_lock:
-        exp = _admin_tokens.get(token)
-        if exp is None:
+        if token in _revoked_tokens:
             return 0
-        if now >= exp:
-            _admin_tokens.pop(token, None)
-            return 0
-        return max(1, int(exp - now))
+    parts = token.split(".")
+    if len(parts) != 3:
+        return 0
+    exp_str, nonce, sig = parts
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        return 0
+    expected_sig = hmac.new(
+        ADMIN_TOKEN_SECRET.encode("utf-8"),
+        f"{exp_str}.{nonce}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(sig, expected_sig):
+        return 0
+    rem = exp - int(time.time())
+    return rem if rem > 0 else 0
 
 
 def verify_admin_token(token: Optional[str]) -> bool:
@@ -605,6 +633,11 @@ def full_payload(include_admin_alerts: bool = False, admin_remaining_s: int = 0)
     }
 
 
+def payload_for_token(token: Optional[str] = None) -> Dict[str, Any]:
+    rem = admin_token_remaining_s(token)
+    return full_payload(include_admin_alerts=(rem > 0), admin_remaining_s=rem)
+
+
 async def _broadcast_async() -> None:
     public_payload = json.dumps(full_payload(include_admin_alerts=False))
     with _ws_lock:
@@ -679,18 +712,15 @@ def serve_mobile() -> FileResponse:
 
 @app.get("/api/state")
 def get_state(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
-    rem = admin_token_remaining_s(x_admin_token)
-    return full_payload(include_admin_alerts=(rem > 0), admin_remaining_s=rem)
+    return payload_for_token(x_admin_token)
 
 
 @app.post("/api/admin/login")
 def admin_login(req: AdminLoginRequest) -> Dict[str, Any]:
     if not hmac.compare_digest(req.password, ADMIN_PASSWORD):
         raise HTTPException(status_code=401, detail="Invalid admin password")
-    token = secrets.token_urlsafe(24)
-    with _auth_lock:
-        _admin_tokens[token] = time.time() + ADMIN_SESSION_TTL_S
-    res = full_payload(include_admin_alerts=True, admin_remaining_s=int(ADMIN_SESSION_TTL_S))
+    token, ttl_s = create_admin_token()
+    res = full_payload(include_admin_alerts=True, admin_remaining_s=ttl_s)
     res["token"] = token
     return res
 
@@ -699,15 +729,14 @@ def admin_login(req: AdminLoginRequest) -> Dict[str, Any]:
 def admin_logout(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
     if x_admin_token:
         with _auth_lock:
-            _admin_tokens.pop(x_admin_token, None)
+            _revoked_tokens.add(x_admin_token)
     return full_payload(include_admin_alerts=False)
 
 
 @app.get("/api/admin/alerts")
 def get_admin_alerts(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
     require_admin_token(x_admin_token)
-    rem = admin_token_remaining_s(x_admin_token)
-    return full_payload(include_admin_alerts=True, admin_remaining_s=rem)
+    return payload_for_token(x_admin_token)
 
 
 @app.websocket("/ws")
@@ -758,14 +787,18 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 
 
 @app.post("/api/location/source")
-async def set_location_source(req: SourceModeRequest) -> Dict[str, Any]:
+async def set_location_source(
+    req: SourceModeRequest, x_admin_token: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     device_state.set_preferred_source(req.mode)
     await _broadcast_async()
-    return full_payload()
+    return payload_for_token(x_admin_token)
 
 
 @app.post("/api/location/live")
-async def post_live_location(req: LiveLocationRequest) -> Dict[str, Any]:
+async def post_live_location(
+    req: LiveLocationRequest, x_admin_token: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     device_state.update_live_fix(
         req.lat,
         req.lon,
@@ -774,11 +807,13 @@ async def post_live_location(req: LiveLocationRequest) -> Dict[str, Any]:
         accuracy_m=req.accuracy_m,
     )
     await _broadcast_async()
-    return full_payload()
+    return payload_for_token(x_admin_token)
 
 
 @app.post("/api/location/laptop-os")
-async def read_windows_os_location() -> Dict[str, Any]:
+async def read_windows_os_location(
+    x_admin_token: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
     """Read real-time location from Windows Location Services (no synthetic fallback)."""
     ps = (
         "Add-Type -AssemblyName System.Device; "
@@ -808,7 +843,7 @@ async def read_windows_os_location() -> Dict[str, Any]:
             accuracy_m=acc,
         )
         await _broadcast_async()
-        res = full_payload()
+        res = payload_for_token(x_admin_token)
         res["ok"] = True
         res["detail"] = f"Locked {lat:.6f}, {lon:.6f}"
         return res
@@ -818,23 +853,27 @@ async def read_windows_os_location() -> Dict[str, Any]:
         f"[GPS] Laptop Windows Location returned {status_label} (enable Windows Location Services or use Browser/Phone GPS)"
     )
     await _broadcast_async()
-    res = full_payload()
+    res = payload_for_token(x_admin_token)
     res["ok"] = False
     res["detail"] = f"Windows Location Services status: {status_label}"
     return res
 
 
 @app.post("/api/user/button")
-async def user_button(req: PressRequest) -> Dict[str, Any]:
+async def user_button(
+    req: PressRequest, x_admin_token: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     outcome = device_state.press_button(req.duration_ms)
     await _broadcast_async()
-    res = full_payload()
+    res = payload_for_token(x_admin_token)
     res["outcome"] = outcome
     return res
 
 
 @app.post("/api/user/profile")
-async def update_user_profile(req: UserProfileRequest) -> Dict[str, Any]:
+async def update_user_profile(
+    req: UserProfileRequest, x_admin_token: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     with device_state.lock:
         if req.student_name.strip():
             device_state.user_profile["student_name"] = req.student_name.strip()
@@ -845,7 +884,7 @@ async def update_user_profile(req: UserProfileRequest) -> Dict[str, Any]:
             f"[USER] Updated info: {device_state.user_profile['student_name']} ({device_state.user_profile['student_id']})"
         )
     await _broadcast_async()
-    return full_payload()
+    return payload_for_token(x_admin_token)
 
 
 @app.post("/api/admin/ack/{alert_id}")
@@ -856,7 +895,7 @@ async def admin_ack(
     if not device_state.acknowledge_alert(alert_id):
         raise HTTPException(status_code=404, detail="Alert not found")
     await _broadcast_async()
-    return full_payload(include_admin_alerts=True)
+    return payload_for_token(x_admin_token)
 
 
 @app.post("/api/admin/clear")
@@ -864,29 +903,33 @@ async def admin_clear(x_admin_token: Optional[str] = Header(default=None)) -> Di
     require_admin_token(x_admin_token)
     device_state.clear_acknowledged()
     await _broadcast_async()
-    return full_payload(include_admin_alerts=True)
+    return payload_for_token(x_admin_token)
 
 
 @app.post("/api/logs/clear")
-async def clear_device_logs() -> Dict[str, Any]:
+async def clear_device_logs(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
     device_state.clear_logs()
     await _broadcast_async()
-    return full_payload()
+    return payload_for_token(x_admin_token)
 
 
 @app.post("/api/serial/connect")
-def serial_connect(req: SerialConnectRequest) -> Dict[str, Any]:
+def serial_connect(
+    req: SerialConnectRequest, x_admin_token: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     serial_bridge.connect(req.port, req.baud)
-    return full_payload()
+    return payload_for_token(x_admin_token)
 
 
 @app.post("/api/serial/disconnect")
-def serial_disconnect() -> Dict[str, Any]:
+def serial_disconnect(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
     serial_bridge.disconnect()
-    return full_payload()
+    return payload_for_token(x_admin_token)
 
 
 @app.post("/api/serial/send")
-def serial_send(req: CliRequest) -> Dict[str, Any]:
+def serial_send(
+    req: CliRequest, x_admin_token: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     serial_bridge.send_line(req.command)
-    return full_payload()
+    return payload_for_token(x_admin_token)
