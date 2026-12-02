@@ -383,6 +383,10 @@ class DeviceState:
             ]
             self.add_log("[ADMIN] Cleared resolved/acknowledged alerts")
 
+    def clear_logs(self) -> None:
+        with self.lock:
+            self.logs.clear()
+
     def snapshot(self) -> Dict[str, Any]:
         with self.lock:
             now = time.time()
@@ -770,6 +774,13 @@ async def admin_ack(alert_id: int) -> Dict[str, Any]:
 @app.post("/api/admin/clear")
 async def admin_clear() -> Dict[str, Any]:
     device_state.clear_acknowledged()
+    await _broadcast_async()
+    return full_payload()
+
+
+@app.post("/api/logs/clear")
+async def clear_device_logs() -> Dict[str, Any]:
+    device_state.clear_logs()
     await _broadcast_async()
     return full_payload()
 

@@ -473,7 +473,10 @@
     </section>
 
     <section class="card col-12">
-      <h2><span>Device Event Log</span></h2>
+      <h2>
+        <span>Device Event Log</span>
+        <button class="btn danger" onclick="clearDeviceLogs()">Delete Log</button>
+      </h2>
       <div id="simLogBox" class="log-box"></div>
     </section>
   </main>
@@ -720,6 +723,11 @@
 
     async function clearResolved() {
       const data = await api('/api/admin/clear', 'POST');
+      render(data.device, data.serial);
+    }
+
+    async function clearDeviceLogs() {
+      const data = await api('/api/logs/clear', 'POST');
       render(data.device, data.serial);
     }
 
