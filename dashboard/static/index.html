@@ -503,6 +503,7 @@
       <h2>
         <span>Admin Console — Live User Tracking &amp; Received Alerts</span>
         <div class="row">
+          <span id="adminSessionTimer" style="font-size:0.78rem;color:#34d399;margin-right:4px;">Session: 5m 00s</span>
           <button class="btn" onclick="clearResolved()">Clear Resolved</button>
           <button class="btn danger" onclick="logoutAdmin()">Lock Admin</button>
           <button class="btn primary" onclick="switchView('device')">Back to Device View</button>
@@ -889,6 +890,21 @@
         document.getElementById('adminActiveCount').textContent = unread;
 
         const isLocked = dev.admin.locked !== false || !adminToken;
+        if (dev.admin.locked && adminToken) {
+          adminToken = '';
+          sessionStorage.removeItem('adminToken');
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'admin_auth', token: '' }));
+          }
+          document.getElementById('adminAuthErr').textContent = 'Admin session expired (5 min). Enter password to unlock.';
+        }
+        const timerEl = document.getElementById('adminSessionTimer');
+        if (!isLocked && dev.admin.session_remaining_s > 0) {
+          const s = dev.admin.session_remaining_s;
+          const m = Math.floor(s / 60);
+          const rem = s % 60;
+          timerEl.textContent = `Session: ${m}m ${String(rem).padStart(2, '0')}s`;
+        }
         document.getElementById('adminLockCard').classList.toggle('hidden', !isLocked);
         document.getElementById('adminContentWrap').classList.toggle('hidden', isLocked);
 

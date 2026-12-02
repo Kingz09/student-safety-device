@@ -39,26 +39,38 @@ GPS_TIMEOUT_S = 30.0
 BUZZER_TIMEOUT_S = 60.0
 LIVE_FIX_STALE_S = 15.0
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "1234")
+ADMIN_SESSION_TTL_S = 300.0  # 5 minutes
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 _main_loop: Optional[asyncio.AbstractEventLoop] = None
 _ws_clients: Dict[WebSocket, Optional[str]] = {}
 _ws_lock = threading.Lock()
-_admin_tokens: Set[str] = set()
+_admin_tokens: Dict[str, float] = {}
 _auth_lock = threading.Lock()
 
 
-def verify_admin_token(token: Optional[str]) -> bool:
+def admin_token_remaining_s(token: Optional[str]) -> int:
     if not token:
-        return False
+        return 0
+    now = time.time()
     with _auth_lock:
-        return token in _admin_tokens
+        exp = _admin_tokens.get(token)
+        if exp is None:
+            return 0
+        if now >= exp:
+            _admin_tokens.pop(token, None)
+            return 0
+        return max(1, int(exp - now))
+
+
+def verify_admin_token(token: Optional[str]) -> bool:
+    return admin_token_remaining_s(token) > 0
 
 
 def require_admin_token(x_admin_token: Optional[str]) -> None:
     if not verify_admin_token(x_admin_token):
-        raise HTTPException(status_code=401, detail="Admin authentication required")
+        raise HTTPException(status_code=401, detail="Admin authentication required or session expired")
 
 
 def get_lan_ip() -> Optional[str]:
@@ -405,7 +417,7 @@ class DeviceState:
         with self.lock:
             self.logs.clear()
 
-    def snapshot(self, include_admin_alerts: bool = False) -> Dict[str, Any]:
+    def snapshot(self, include_admin_alerts: bool = False, admin_remaining_s: int = 0) -> Dict[str, Any]:
         with self.lock:
             now = time.time()
             remaining_buzzer = 0
@@ -448,6 +460,7 @@ class DeviceState:
                     "alerts": list(self.admin_alerts) if include_admin_alerts else [],
                     "unread_count": unacked_count,
                     "locked": not include_admin_alerts,
+                    "session_remaining_s": admin_remaining_s if include_admin_alerts else 0,
                 },
                 "logs": self.logs[-80:],
             }
@@ -582,25 +595,28 @@ device_state = DeviceState()
 serial_bridge = SerialBridge(device_state)
 
 
-def full_payload(include_admin_alerts: bool = False) -> Dict[str, Any]:
+def full_payload(include_admin_alerts: bool = False, admin_remaining_s: int = 0) -> Dict[str, Any]:
     return {
-        "device": device_state.snapshot(include_admin_alerts=include_admin_alerts),
+        "device": device_state.snapshot(
+            include_admin_alerts=include_admin_alerts,
+            admin_remaining_s=admin_remaining_s,
+        ),
         "serial": serial_bridge.snapshot(),
     }
 
 
 async def _broadcast_async() -> None:
     public_payload = json.dumps(full_payload(include_admin_alerts=False))
-    admin_payload: Optional[str] = None
     with _ws_lock:
         clients = list(_ws_clients.items())
     dead: List[WebSocket] = []
     for ws, tok in clients:
         try:
-            if verify_admin_token(tok):
-                if admin_payload is None:
-                    admin_payload = json.dumps(full_payload(include_admin_alerts=True))
-                await ws.send_text(admin_payload)
+            rem = admin_token_remaining_s(tok)
+            if rem > 0:
+                await ws.send_text(
+                    json.dumps(full_payload(include_admin_alerts=True, admin_remaining_s=rem))
+                )
             else:
                 await ws.send_text(public_payload)
         except Exception:
@@ -663,7 +679,8 @@ def serve_mobile() -> FileResponse:
 
 @app.get("/api/state")
 def get_state(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
-    return full_payload(include_admin_alerts=verify_admin_token(x_admin_token))
+    rem = admin_token_remaining_s(x_admin_token)
+    return full_payload(include_admin_alerts=(rem > 0), admin_remaining_s=rem)
 
 
 @app.post("/api/admin/login")
@@ -672,8 +689,8 @@ def admin_login(req: AdminLoginRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=401, detail="Invalid admin password")
     token = secrets.token_urlsafe(24)
     with _auth_lock:
-        _admin_tokens.add(token)
-    res = full_payload(include_admin_alerts=True)
+        _admin_tokens[token] = time.time() + ADMIN_SESSION_TTL_S
+    res = full_payload(include_admin_alerts=True, admin_remaining_s=int(ADMIN_SESSION_TTL_S))
     res["token"] = token
     return res
 
@@ -682,14 +699,15 @@ def admin_login(req: AdminLoginRequest) -> Dict[str, Any]:
 def admin_logout(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
     if x_admin_token:
         with _auth_lock:
-            _admin_tokens.discard(x_admin_token)
+            _admin_tokens.pop(x_admin_token, None)
     return full_payload(include_admin_alerts=False)
 
 
 @app.get("/api/admin/alerts")
 def get_admin_alerts(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
     require_admin_token(x_admin_token)
-    return full_payload(include_admin_alerts=True)
+    rem = admin_token_remaining_s(x_admin_token)
+    return full_payload(include_admin_alerts=True, admin_remaining_s=rem)
 
 
 @app.websocket("/ws")
@@ -699,8 +717,9 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     with _ws_lock:
         _ws_clients[ws] = init_token
     try:
+        rem = admin_token_remaining_s(init_token)
         await ws.send_text(
-            json.dumps(full_payload(include_admin_alerts=verify_admin_token(init_token)))
+            json.dumps(full_payload(include_admin_alerts=(rem > 0), admin_remaining_s=rem))
         )
         while True:
             raw = await ws.receive_text()
@@ -712,8 +731,9 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 tok = msg.get("token")
                 with _ws_lock:
                     _ws_clients[ws] = tok
+                rem = admin_token_remaining_s(tok)
                 await ws.send_text(
-                    json.dumps(full_payload(include_admin_alerts=verify_admin_token(tok)))
+                    json.dumps(full_payload(include_admin_alerts=(rem > 0), admin_remaining_s=rem))
                 )
             elif msg.get("type") == "live_location":
                 lat = msg.get("lat")
