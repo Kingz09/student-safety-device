@@ -255,6 +255,7 @@
     button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     button.btn.danger { background: #b91c1c; border-color: #dc2626; color: #fff; }
     button.btn.ok { background: #047857; border-color: #10b981; color: #fff; }
+    button.btn.warn { background: #b45309; border-color: #f59e0b; color: #fff; }
 
     input, select {
       width: 100%;
@@ -492,8 +493,7 @@
         <span>Admin Console — Live User Tracking &amp; Received Alerts</span>
         <div class="row">
           <span id="adminSessionTimer" style="font-size:0.78rem;color:#34d399;margin-right:4px;">Session: 30m 00s</span>
-          <button id="btnAdminRingToggle" class="btn ok" onclick="toggleAdminRing()">Ring: ON</button>
-          <button class="btn" onclick="testAdminRing()">Test Ring</button>
+          <button id="btnAdminRingToggle" class="btn" onclick="toggleAdminRing()">Mute</button>
           <button class="btn" onclick="clearResolved()">Clear Resolved</button>
           <button class="btn danger" onclick="logoutAdmin()">Lock Admin</button>
           <button class="btn primary" onclick="switchView('device')">Back to Device View</button>
@@ -603,8 +603,8 @@
     function syncRingButton() {
       const btn = document.getElementById('btnAdminRingToggle');
       if (!btn) return;
-      btn.textContent = adminRingEnabled ? 'Ring: ON' : 'Ring: MUTED';
-      btn.className = adminRingEnabled ? 'btn ok' : 'btn';
+      btn.textContent = adminRingEnabled ? 'Mute' : 'Unmute';
+      btn.className = adminRingEnabled ? 'btn' : 'btn warn';
     }
 
     function toggleAdminRing() {
@@ -617,11 +617,6 @@
       } else if (prevUnreadCount > 0 && adminToken) {
         startAdminRing();
       }
-    }
-
-    function testAdminRing() {
-      ensureAudioCtx();
-      playRingChime();
     }
 
     document.addEventListener('pointerdown', () => {
