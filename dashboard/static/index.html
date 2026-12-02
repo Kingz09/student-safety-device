@@ -191,21 +191,22 @@
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 12px;
-      padding: 8px 0;
+      justify-content: center;
+      gap: 18px;
+      padding: 18px 0;
     }
     .panic-btn {
-      width: 148px;
-      height: 148px;
+      width: 220px;
+      height: 220px;
       border-radius: 50%;
-      border: 5px solid #991b1b;
+      border: 7px solid #991b1b;
       background: radial-gradient(circle at 35% 30%, #f87171, #dc2626 65%, #991b1b);
       color: #fff;
       font-weight: 800;
-      font-size: 0.95rem;
+      font-size: 1.35rem;
       cursor: pointer;
       user-select: none;
-      box-shadow: 0 10px 26px rgba(220, 38, 38, 0.35);
+      box-shadow: 0 12px 32px rgba(220, 38, 38, 0.4);
       transition: transform 0.08s ease;
     }
     .panic-btn:active { transform: scale(0.95); }
@@ -399,13 +400,6 @@
       <div class="panic-zone">
         <button id="panicBtn" class="panic-btn">HOLD 1.5s<br/>SOS</button>
         <div class="hold-bar-wrap"><div id="holdBar" class="hold-bar"></div></div>
-        <div class="row" style="justify-content:center;">
-          <button class="btn" onclick="triggerPress(400)">Test Short Press (0.4s)</button>
-          <button class="btn danger" onclick="triggerPress(1500)">Test Long Press (1.5s)</button>
-        </div>
-        <small style="color:var(--muted);text-align:center;">
-          Short press (&lt; 1.5 s) is ignored. Hold 1.5 s to send user info &amp; live location to Admin, or hold 1.5 s in ALERTED to cancel.
-        </small>
       </div>
     </section>
 
@@ -460,14 +454,6 @@
         </div>
       </div>
     </section>
-
-    <section class="card col-12">
-      <h2>
-        <span>Device Event Log</span>
-        <button class="btn danger" onclick="clearDeviceLogs()">Delete Log</button>
-      </h2>
-      <div id="simLogBox" class="log-box"></div>
-    </section>
   </main>
 
   <!-- ADMIN VIEW -->
@@ -478,7 +464,7 @@
         <button class="btn" onclick="switchView('device')">Back to Device View</button>
       </h2>
       <p style="font-size:0.86rem;color:var(--muted);margin-top:0;">
-        Enter the Admin password to view incoming user alerts, live coordinates, and serial receiver controls.
+        Enter the Admin password to view incoming user alerts, live coordinates, and device event logs.
       </p>
       <div class="row" style="max-width:440px;">
         <input type="password" id="inpAdminPwd" placeholder="Admin password" style="flex:1;" onkeydown="if(event.key==='Enter')loginAdmin()" />
@@ -516,6 +502,14 @@
         </div>
       </div>
     </section>
+
+    <section class="card col-12">
+      <h2>
+        <span>Device Event Log</span>
+        <button class="btn danger" onclick="clearDeviceLogs()">Delete Log</button>
+      </h2>
+      <div id="simLogBox" class="log-box"></div>
+    </section>
     </div>
   </main>
 
@@ -530,7 +524,12 @@
     let adminRingEnabled = localStorage.getItem('adminRingEnabled') !== 'false';
     let audioCtx = null;
     let ringIntervalId = null;
-    let prevUnreadCount = 0;
+    let ringTimeoutId = null;
+    let currentView = 'device';
+    let latestAdminLocked = true;
+    let latestUnreadCount = 0;
+    let latestActiveAlertId = null;
+    const ringedAlertIds = new Set();
     let titleFlashId = null;
     const BASE_TITLE = document.title;
 
@@ -577,15 +576,18 @@
     }
 
     function startAdminRing() {
-      if (!adminRingEnabled || ringIntervalId !== null) return;
+      if (currentView !== 'admin' || latestAdminLocked || !adminRingEnabled || ringIntervalId !== null) return;
       playRingChime();
       ringIntervalId = setInterval(() => {
-        if (!adminRingEnabled) {
+        if (currentView !== 'admin' || latestAdminLocked || !adminRingEnabled) {
           stopAdminRing();
           return;
         }
         playRingChime();
-      }, 2000);
+      }, 1000);
+      ringTimeoutId = setTimeout(() => {
+        stopAdminRing();
+      }, 3000);
     }
 
     function stopAdminRing() {
@@ -593,11 +595,39 @@
         clearInterval(ringIntervalId);
         ringIntervalId = null;
       }
+      if (ringTimeoutId !== null) {
+        clearTimeout(ringTimeoutId);
+        ringTimeoutId = null;
+      }
+    }
+
+    function stopTitleFlash() {
       if (titleFlashId !== null) {
         clearInterval(titleFlashId);
         titleFlashId = null;
       }
       document.title = BASE_TITLE;
+    }
+
+    function evaluateAdminNotifications() {
+      if (currentView !== 'admin' || latestAdminLocked || latestUnreadCount <= 0) {
+        stopAdminRing();
+        stopTitleFlash();
+        return;
+      }
+      if (titleFlashId === null) {
+        let toggleTitle = false;
+        titleFlashId = setInterval(() => {
+          toggleTitle = !toggleTitle;
+          document.title = toggleTitle
+            ? `EMERGENCY ALERT (${latestUnreadCount}) — Admin`
+            : BASE_TITLE;
+        }, 900);
+      }
+      if (adminRingEnabled && latestActiveAlertId !== null && !ringedAlertIds.has(latestActiveAlertId)) {
+        ringedAlertIds.add(latestActiveAlertId);
+        startAdminRing();
+      }
     }
 
     function syncRingButton() {
@@ -614,8 +644,9 @@
       syncRingButton();
       if (!adminRingEnabled) {
         stopAdminRing();
-      } else if (prevUnreadCount > 0 && adminToken) {
-        startAdminRing();
+      } else if (currentView === 'admin' && !latestAdminLocked && latestActiveAlertId !== null) {
+        ringedAlertIds.delete(latestActiveAlertId);
+        evaluateAdminNotifications();
       }
     }
 
@@ -624,11 +655,13 @@
     }, { passive: true });
 
     function switchView(view) {
+      currentView = view;
       const isAdmin = view === 'admin';
       document.getElementById('deviceView').classList.toggle('hidden', isAdmin);
       document.getElementById('adminView').classList.toggle('hidden', !isAdmin);
       document.getElementById('btnDeviceView').classList.toggle('active', !isAdmin);
       document.getElementById('btnAdminView').classList.toggle('active', isAdmin);
+      evaluateAdminNotifications();
     }
 
     function connectWebSocket() {
@@ -814,6 +847,7 @@
 
     async function logoutAdmin() {
       stopAdminRing();
+      stopTitleFlash();
       try {
         await api('/api/admin/logout', 'POST');
       } catch (e) {}
@@ -947,25 +981,13 @@
         document.getElementById('adminLockCard').classList.toggle('hidden', !isLocked);
         document.getElementById('adminContentWrap').classList.toggle('hidden', isLocked);
 
-        if (!isLocked && unread > 0) {
-          if (adminRingEnabled) {
-            startAdminRing();
-          }
-          if (titleFlashId === null) {
-            let toggleTitle = false;
-            titleFlashId = setInterval(() => {
-              toggleTitle = !toggleTitle;
-              document.title = toggleTitle
-                ? `EMERGENCY ALERT (${unread}) — Admin`
-                : BASE_TITLE;
-            }, 900);
-          }
-        } else {
-          stopAdminRing();
-        }
-        prevUnreadCount = unread;
-
         const alerts = dev.admin.alerts || [];
+        const activeAlert = alerts.find(a => a.type === 'EMERGENCY' && !a.acknowledged);
+        latestAdminLocked = isLocked;
+        latestUnreadCount = unread;
+        latestActiveAlertId = activeAlert ? activeAlert.id : null;
+        evaluateAdminNotifications();
+
         const listEl = document.getElementById('adminAlertsList');
         if (alerts.length === 0) {
           listEl.innerHTML = '<div style="color:var(--muted);font-size:0.86rem;">No incoming user alerts yet. When a user triggers the panic button (via Phone, Laptop, or ESP32), their info and real-time location appear here.</div>';
