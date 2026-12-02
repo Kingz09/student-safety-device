@@ -483,11 +483,28 @@
 
   <!-- ADMIN VIEW -->
   <main id="adminView" class="container hidden">
+    <section id="adminLockCard" class="card col-12">
+      <h2>
+        <span>Admin Authentication Required</span>
+        <button class="btn" onclick="switchView('device')">Back to Device View</button>
+      </h2>
+      <p style="font-size:0.86rem;color:var(--muted);margin-top:0;">
+        Enter the Admin password to view incoming user alerts, live coordinates, and serial receiver controls.
+      </p>
+      <div class="row" style="max-width:440px;">
+        <input type="password" id="inpAdminPwd" placeholder="Admin password" style="flex:1;" onkeydown="if(event.key==='Enter')loginAdmin()" />
+        <button class="btn primary" onclick="loginAdmin()">Unlock Admin</button>
+      </div>
+      <div id="adminAuthErr" style="margin-top:8px;font-size:0.82rem;color:var(--danger);"></div>
+    </section>
+
+    <div id="adminContentWrap" class="col-12 hidden" style="display:grid;grid-template-columns:repeat(12,1fr);gap:16px;">
     <section class="card col-12">
       <h2>
         <span>Admin Console — Live User Tracking &amp; Received Alerts</span>
         <div class="row">
           <button class="btn" onclick="clearResolved()">Clear Resolved</button>
+          <button class="btn danger" onclick="logoutAdmin()">Lock Admin</button>
           <button class="btn primary" onclick="switchView('device')">Back to Device View</button>
         </div>
       </h2>
@@ -523,6 +540,7 @@
       </div>
       <div id="serialLogBox" class="log-box" style="height:150px;"></div>
     </section>
+    </div>
   </main>
 
   <script>
@@ -532,6 +550,7 @@
     let ws = null;
     let geoWatchId = null;
     let latestPhoneUrl = '';
+    let adminToken = sessionStorage.getItem('adminToken') || '';
 
     const panicBtn = document.getElementById('panicBtn');
     const holdBar = document.getElementById('holdBar');
@@ -550,7 +569,8 @@
 
     function connectWebSocket() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${location.host}/ws`);
+      const qs = adminToken ? `?token=${encodeURIComponent(adminToken)}` : '';
+      ws = new WebSocket(`${proto}//${location.host}/ws${qs}`);
       const pill = document.getElementById('wsPill');
 
       ws.onopen = () => {
@@ -692,10 +712,60 @@
     panicBtn.addEventListener('touchend', (e) => { e.preventDefault(); cancelHold(); });
 
     async function api(path, method = 'GET', body = null) {
-      const opts = { method, headers: { 'Content-Type': 'application/json' } };
+      const headers = { 'Content-Type': 'application/json' };
+      if (adminToken) headers['X-Admin-Token'] = adminToken;
+      const opts = { method, headers };
       if (body) opts.body = JSON.stringify(body);
       const res = await fetch(path, opts);
-      return res.json();
+      const data = await res.json();
+      if (res.status === 401) {
+        adminToken = '';
+        sessionStorage.removeItem('adminToken');
+        throw new Error(data.detail || 'Unauthorized');
+      }
+      if (!res.ok) {
+        throw new Error(data.detail || 'Request failed');
+      }
+      return data;
+    }
+
+    async function loginAdmin() {
+      const pwdEl = document.getElementById('inpAdminPwd');
+      const errEl = document.getElementById('adminAuthErr');
+      errEl.textContent = '';
+      try {
+        const res = await fetch('/api/admin/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: pwdEl.value })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          errEl.textContent = data.detail || 'Invalid admin password';
+          return;
+        }
+        adminToken = data.token;
+        sessionStorage.setItem('adminToken', adminToken);
+        pwdEl.value = '';
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'admin_auth', token: adminToken }));
+        }
+        render(data.device, data.serial);
+      } catch (e) {
+        errEl.textContent = 'Login failed';
+      }
+    }
+
+    async function logoutAdmin() {
+      try {
+        await api('/api/admin/logout', 'POST');
+      } catch (e) {}
+      adminToken = '';
+      sessionStorage.removeItem('adminToken');
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'admin_auth', token: '' }));
+      }
+      fallbackPoll();
     }
 
     async function triggerPress(durationMs) {
@@ -817,6 +887,10 @@
         badgeEl.textContent = unread;
         badgeEl.classList.toggle('show', unread > 0);
         document.getElementById('adminActiveCount').textContent = unread;
+
+        const isLocked = dev.admin.locked !== false || !adminToken;
+        document.getElementById('adminLockCard').classList.toggle('hidden', !isLocked);
+        document.getElementById('adminContentWrap').classList.toggle('hidden', isLocked);
 
         const alerts = dev.admin.alerts || [];
         const listEl = document.getElementById('adminAlertsList');

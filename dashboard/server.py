@@ -10,8 +10,11 @@ Supports three real-time location sources (zero simulated coordinates):
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import os
 import re
+import secrets
 import socket
 import subprocess
 import threading
@@ -20,7 +23,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -35,12 +38,27 @@ except ImportError:
 GPS_TIMEOUT_S = 30.0
 BUZZER_TIMEOUT_S = 60.0
 LIVE_FIX_STALE_S = 15.0
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "1234")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 _main_loop: Optional[asyncio.AbstractEventLoop] = None
-_ws_clients: Set[WebSocket] = set()
+_ws_clients: Dict[WebSocket, Optional[str]] = {}
 _ws_lock = threading.Lock()
+_admin_tokens: Set[str] = set()
+_auth_lock = threading.Lock()
+
+
+def verify_admin_token(token: Optional[str]) -> bool:
+    if not token:
+        return False
+    with _auth_lock:
+        return token in _admin_tokens
+
+
+def require_admin_token(x_admin_token: Optional[str]) -> None:
+    if not verify_admin_token(x_admin_token):
+        raise HTTPException(status_code=401, detail="Admin authentication required")
 
 
 def get_lan_ip() -> Optional[str]:
@@ -387,7 +405,7 @@ class DeviceState:
         with self.lock:
             self.logs.clear()
 
-    def snapshot(self) -> Dict[str, Any]:
+    def snapshot(self, include_admin_alerts: bool = False) -> Dict[str, Any]:
         with self.lock:
             now = time.time()
             remaining_buzzer = 0
@@ -427,8 +445,9 @@ class DeviceState:
                     "phone_fix": dict(phone_fix) if phone_fix else None,
                 },
                 "admin": {
-                    "alerts": list(self.admin_alerts),
+                    "alerts": list(self.admin_alerts) if include_admin_alerts else [],
                     "unread_count": unacked_count,
+                    "locked": not include_admin_alerts,
                 },
                 "logs": self.logs[-80:],
             }
@@ -563,27 +582,33 @@ device_state = DeviceState()
 serial_bridge = SerialBridge(device_state)
 
 
-def full_payload() -> Dict[str, Any]:
+def full_payload(include_admin_alerts: bool = False) -> Dict[str, Any]:
     return {
-        "device": device_state.snapshot(),
+        "device": device_state.snapshot(include_admin_alerts=include_admin_alerts),
         "serial": serial_bridge.snapshot(),
     }
 
 
 async def _broadcast_async() -> None:
-    payload = json.dumps(full_payload())
+    public_payload = json.dumps(full_payload(include_admin_alerts=False))
+    admin_payload: Optional[str] = None
     with _ws_lock:
-        clients = list(_ws_clients)
+        clients = list(_ws_clients.items())
     dead: List[WebSocket] = []
-    for ws in clients:
+    for ws, tok in clients:
         try:
-            await ws.send_text(payload)
+            if verify_admin_token(tok):
+                if admin_payload is None:
+                    admin_payload = json.dumps(full_payload(include_admin_alerts=True))
+                await ws.send_text(admin_payload)
+            else:
+                await ws.send_text(public_payload)
         except Exception:
             dead.append(ws)
     if dead:
         with _ws_lock:
             for ws in dead:
-                _ws_clients.discard(ws)
+                _ws_clients.pop(ws, None)
 
 
 def notify_ws_clients() -> None:
@@ -613,6 +638,10 @@ class SourceModeRequest(BaseModel):
     mode: str
 
 
+class AdminLoginRequest(BaseModel):
+    password: str
+
+
 class CliRequest(BaseModel):
     command: str
 
@@ -633,24 +662,60 @@ def serve_mobile() -> FileResponse:
 
 
 @app.get("/api/state")
-def get_state() -> Dict[str, Any]:
-    return full_payload()
+def get_state(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    return full_payload(include_admin_alerts=verify_admin_token(x_admin_token))
+
+
+@app.post("/api/admin/login")
+def admin_login(req: AdminLoginRequest) -> Dict[str, Any]:
+    if not hmac.compare_digest(req.password, ADMIN_PASSWORD):
+        raise HTTPException(status_code=401, detail="Invalid admin password")
+    token = secrets.token_urlsafe(24)
+    with _auth_lock:
+        _admin_tokens.add(token)
+    res = full_payload(include_admin_alerts=True)
+    res["token"] = token
+    return res
+
+
+@app.post("/api/admin/logout")
+def admin_logout(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    if x_admin_token:
+        with _auth_lock:
+            _admin_tokens.discard(x_admin_token)
+    return full_payload(include_admin_alerts=False)
+
+
+@app.get("/api/admin/alerts")
+def get_admin_alerts(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    require_admin_token(x_admin_token)
+    return full_payload(include_admin_alerts=True)
 
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
     await ws.accept()
+    init_token = ws.query_params.get("token")
     with _ws_lock:
-        _ws_clients.add(ws)
+        _ws_clients[ws] = init_token
     try:
-        await ws.send_text(json.dumps(full_payload()))
+        await ws.send_text(
+            json.dumps(full_payload(include_admin_alerts=verify_admin_token(init_token)))
+        )
         while True:
             raw = await ws.receive_text()
             try:
                 msg = json.loads(raw)
             except Exception:
                 continue
-            if msg.get("type") == "live_location":
+            if msg.get("type") == "admin_auth":
+                tok = msg.get("token")
+                with _ws_lock:
+                    _ws_clients[ws] = tok
+                await ws.send_text(
+                    json.dumps(full_payload(include_admin_alerts=verify_admin_token(tok)))
+                )
+            elif msg.get("type") == "live_location":
                 lat = msg.get("lat")
                 lon = msg.get("lon")
                 acc = msg.get("accuracy_m")
@@ -669,7 +734,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         pass
     finally:
         with _ws_lock:
-            _ws_clients.discard(ws)
+            _ws_clients.pop(ws, None)
 
 
 @app.post("/api/location/source")
@@ -764,18 +829,22 @@ async def update_user_profile(req: UserProfileRequest) -> Dict[str, Any]:
 
 
 @app.post("/api/admin/ack/{alert_id}")
-async def admin_ack(alert_id: int) -> Dict[str, Any]:
+async def admin_ack(
+    alert_id: int, x_admin_token: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
+    require_admin_token(x_admin_token)
     if not device_state.acknowledge_alert(alert_id):
         raise HTTPException(status_code=404, detail="Alert not found")
     await _broadcast_async()
-    return full_payload()
+    return full_payload(include_admin_alerts=True)
 
 
 @app.post("/api/admin/clear")
-async def admin_clear() -> Dict[str, Any]:
+async def admin_clear(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    require_admin_token(x_admin_token)
     device_state.clear_acknowledged()
     await _broadcast_async()
-    return full_payload()
+    return full_payload(include_admin_alerts=True)
 
 
 @app.post("/api/logs/clear")
