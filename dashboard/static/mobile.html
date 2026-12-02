@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Phone GPS Tracker — Student Safety Device</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --panel: #111a2e;
+      --panel-2: #16213a;
+      --border: #253456;
+      --text: #e6edf7;
+      --muted: #93a4c3;
+      --accent: #3b82f6;
+      --danger: #ef4444;
+      --ok: #10b981;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .wrap {
+      max-width: 460px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    h1 { margin: 0 0 4px; font-size: 1.1rem; }
+    p.sub { margin: 0; font-size: 0.82rem; color: var(--muted); }
+    .pill {
+      display: inline-block;
+      margin-top: 8px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      background: rgba(148, 163, 184, 0.16);
+      color: var(--muted);
+    }
+    .pill.live { background: rgba(16, 185, 129, 0.2); color: #34d399; }
+    .btn {
+      width: 100%;
+      padding: 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--accent);
+      color: #fff;
+      font-weight: 700;
+      font-size: 0.95rem;
+      cursor: pointer;
+    }
+    .btn.stop { background: #334155; }
+    .sos-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+    .sos-btn {
+      width: 168px;
+      height: 168px;
+      border-radius: 50%;
+      border: 6px solid #991b1b;
+      background: radial-gradient(circle at 35% 30%, #f87171, #dc2626 65%, #991b1b);
+      color: #fff;
+      font-size: 1.05rem;
+      font-weight: 800;
+      user-select: none;
+      touch-action: none;
+      box-shadow: 0 10px 26px rgba(220, 38, 38, 0.4);
+    }
+    .bar-wrap {
+      width: 100%;
+      height: 8px;
+      background: var(--panel-2);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .bar { width: 0%; height: 100%; background: var(--danger); }
+    input {
+      width: 100%;
+      padding: 9px 10px;
+      margin-top: 6px;
+      margin-bottom: 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      font-size: 0.9rem;
+    }
+    label { font-size: 0.78rem; color: var(--muted); }
+    .coords {
+      margin-top: 10px;
+      padding: 10px;
+      background: var(--panel-2);
+      border-radius: 8px;
+      font-size: 0.85rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Phone GPS Tracker</h1>
+      <p class="sub">Stream this phone's real-time GPS to the Admin Console</p>
+      <span id="wsStatus" class="pill">WS: CONNECTING</span>
+    </div>
+
+    <div class="card">
+      <button id="btnShare" class="btn" onclick="togglePhoneGps()">Start Sharing Phone GPS</button>
+      <div class="coords" id="coordBox">Location not started yet.</div>
+    </div>
+
+    <div class="card sos-wrap">
+      <button id="sosBtn" class="sos-btn">HOLD 1.5s<br/>SEND SOS</button>
+      <div class="bar-wrap"><div id="holdBar" class="bar"></div></div>
+      <div id="fsmStatus" style="font-size:0.84rem;color:var(--muted);">State: IDLE</div>
+    </div>
+
+    <div class="card">
+      <label for="pName">Student / User Name</label>
+      <input id="pName" type="text" value="Student Wearer" />
+      <label for="pId">Student ID</label>
+      <input id="pId" type="text" value="STU-001" />
+      <label for="pNote">Note</label>
+      <input id="pNote" type="text" placeholder="Optional note" />
+      <button class="btn" style="background:#1e293b;" onclick="saveInfo()">Update User Info</button>
+    </div>
+  </div>
+
+  <script>
+    let ws = null;
+    let watchId = null;
+    let holdTimer = null;
+    let holdStart = 0;
+
+    function connectWs() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/ws`);
+      const el = document.getElementById('wsStatus');
+      ws.onopen = () => {
+        el.textContent = 'WS: CONNECTED';
+        el.className = 'pill live';
+      };
+      ws.onmessage = (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          if (data.device) {
+            document.getElementById('fsmStatus').textContent =
+              `State: ${data.device.state} (${data.device.status_badge})`;
+          }
+        } catch (e) {}
+      };
+      ws.onclose = () => {
+        el.textContent = 'WS: RECONNECTING';
+        el.className = 'pill';
+        setTimeout(connectWs, 1500);
+      };
+    }
+
+    function togglePhoneGps() {
+      const btn = document.getElementById('btnShare');
+      const box = document.getElementById('coordBox');
+      if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+        btn.textContent = 'Start Sharing Phone GPS';
+        btn.className = 'btn';
+        box.textContent = 'Stopped sharing phone GPS.';
+        return;
+      }
+      if (!navigator.geolocation) {
+        box.textContent = 'Geolocation is not supported on this browser.';
+        return;
+      }
+      box.textContent = 'Requesting phone GPS permission...';
+      watchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          const lat = pos.coords.latitude;
+          const lon = pos.coords.longitude;
+          const acc = pos.coords.accuracy;
+          btn.textContent = 'Stop Sharing Phone GPS';
+          btn.className = 'btn stop';
+          box.innerHTML = `<strong>Live Phone GPS:</strong><br/>${lat.toFixed(6)}, ${lon.toFixed(6)} (±${Math.round(acc)} m)`;
+
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+              type: 'live_location',
+              lat,
+              lon,
+              accuracy_m: acc,
+              source: 'Phone GPS',
+              source_kind: 'PHONE_MOBILE'
+            }));
+          } else {
+            fetch('/api/location/live', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                lat,
+                lon,
+                accuracy_m: acc,
+                source: 'Phone GPS',
+                source_kind: 'PHONE_MOBILE'
+              })
+            });
+          }
+        },
+        (err) => {
+          box.textContent = 'GPS Error: ' + err.message;
+          navigator.geolocation.clearWatch(watchId);
+          watchId = null;
+          btn.textContent = 'Start Sharing Phone GPS';
+          btn.className = 'btn';
+        },
+        { enableHighAccuracy: true, maximumAge: 2000, timeout: 15000 }
+      );
+    }
+
+    async function triggerSos(durationMs) {
+      await fetch('/api/user/button', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ duration_ms: durationMs })
+      });
+    }
+
+    async function saveInfo() {
+      await fetch('/api/user/profile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          student_name: document.getElementById('pName').value,
+          student_id: document.getElementById('pId').value,
+          note: document.getElementById('pNote').value
+        })
+      });
+    }
+
+    const sosBtn = document.getElementById('sosBtn');
+    const holdBar = document.getElementById('holdBar');
+    function startHold() {
+      if (holdTimer) return;
+      holdStart = Date.now();
+      holdTimer = setInterval(() => {
+        const elapsed = Date.now() - holdStart;
+        holdBar.style.width = Math.min(100, (elapsed / 1500) * 100) + '%';
+        if (elapsed >= 1500) {
+          clearInterval(holdTimer);
+          holdTimer = null;
+          holdBar.style.width = '0%';
+          triggerSos(1500);
+        }
+      }, 40);
+    }
+    function endHold() {
+      if (!holdTimer) return;
+      const elapsed = Date.now() - holdStart;
+      clearInterval(holdTimer);
+      holdTimer = null;
+      holdBar.style.width = '0%';
+      if (elapsed < 1500) triggerSos(elapsed);
+    }
+    sosBtn.addEventListener('touchstart', (e) => { e.preventDefault(); startHold(); });
+    sosBtn.addEventListener('touchend', (e) => { e.preventDefault(); endHold(); });
+    sosBtn.addEventListener('mousedown', startHold);
+    sosBtn.addEventListener('mouseup', endHold);
+    sosBtn.addEventListener('mouseleave', endHold);
+
+    connectWs();
+  </script>
+</body>
+</html>

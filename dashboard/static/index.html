@@ -1,0 +1,891 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Student Safety Device — ESP32 Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --panel: #111a2e;
+      --panel-2: #16213a;
+      --border: #253456;
+      --text: #e6edf7;
+      --muted: #93a4c3;
+      --accent: #3b82f6;
+      --danger: #ef4444;
+      --warn: #f59e0b;
+      --ok: #10b981;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 16px 24px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      letter-spacing: 0.2px;
+    }
+    .brand p {
+      margin: 2px 0 0;
+      color: var(--muted);
+      font-size: 0.82rem;
+    }
+    .header-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .ws-pill {
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      background: rgba(148, 163, 184, 0.14);
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .ws-pill.live {
+      background: rgba(16, 185, 129, 0.16);
+      color: #34d399;
+      border-color: rgba(16, 185, 129, 0.4);
+    }
+    .nav-btn {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 16px;
+      font-size: 0.85rem;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .nav-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .badge-count {
+      background: var(--danger);
+      color: #fff;
+      font-size: 0.72rem;
+      padding: 1px 7px;
+      border-radius: 999px;
+      display: none;
+    }
+    .badge-count.show { display: inline-block; }
+
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 20px 24px 36px;
+      display: grid;
+      grid-template-columns: repeat(12, 1fr);
+      gap: 16px;
+    }
+    .hidden { display: none !important; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 0.92rem;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .col-5 { grid-column: span 5; }
+    .col-7 { grid-column: span 7; }
+    .col-12 { grid-column: span 12; }
+    @media (max-width: 960px) {
+      .col-5, .col-7 { grid-column: span 12; }
+    }
+    .fsm-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .fsm-node {
+      flex: 1 1 110px;
+      text-align: center;
+      padding: 8px 10px;
+      border-radius: 8px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .fsm-node.active {
+      background: rgba(59, 130, 246, 0.2);
+      border-color: var(--accent);
+      color: #93c5fd;
+    }
+    .fsm-node.active.ALERTED, .fsm-node.active.ACTIVATING, .fsm-node.active.SENDING {
+      background: rgba(239, 68, 68, 0.2);
+      border-color: var(--danger);
+      color: #fca5a5;
+    }
+    .fsm-node.active.CANCELLED {
+      background: rgba(245, 158, 11, 0.2);
+      border-color: var(--warn);
+      color: #fcd34d;
+    }
+    .indicators {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+    .stat-box {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .stat-label {
+      font-size: 0.72rem;
+      color: var(--muted);
+      text-transform: uppercase;
+    }
+    .stat-val {
+      margin-top: 4px;
+      font-size: 0.95rem;
+      font-weight: 700;
+    }
+    .dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      margin-right: 6px;
+      background: #475569;
+    }
+    .dot.on { background: var(--danger); box-shadow: 0 0 10px var(--danger); }
+
+    .panic-zone {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      padding: 8px 0;
+    }
+    .panic-btn {
+      width: 148px;
+      height: 148px;
+      border-radius: 50%;
+      border: 5px solid #991b1b;
+      background: radial-gradient(circle at 35% 30%, #f87171, #dc2626 65%, #991b1b);
+      color: #fff;
+      font-weight: 800;
+      font-size: 0.95rem;
+      cursor: pointer;
+      user-select: none;
+      box-shadow: 0 10px 26px rgba(220, 38, 38, 0.35);
+      transition: transform 0.08s ease;
+    }
+    .panic-btn:active { transform: scale(0.95); }
+    .hold-bar-wrap {
+      width: 100%;
+      height: 8px;
+      background: var(--panel-2);
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .hold-bar {
+      width: 0%;
+      height: 100%;
+      background: var(--danger);
+      transition: width 0.05s linear;
+    }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .field-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .field-label {
+      font-size: 0.75rem;
+      color: var(--muted);
+      margin-bottom: 4px;
+      display: block;
+    }
+    button.btn {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 12px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.btn:hover { border-color: var(--accent); }
+    button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.btn.danger { background: #b91c1c; border-color: #dc2626; color: #fff; }
+    button.btn.ok { background: #047857; border-color: #10b981; color: #fff; }
+
+    input, select {
+      width: 100%;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 8px 10px;
+      font-size: 0.84rem;
+    }
+    .source-tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    @media (max-width: 700px) {
+      .source-tabs { grid-template-columns: repeat(2, 1fr); }
+    }
+    .src-tab {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 7px;
+      padding: 7px 8px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      cursor: pointer;
+      text-align: center;
+    }
+    .src-tab.active {
+      background: rgba(59, 130, 246, 0.22);
+      border-color: var(--accent);
+      color: #93c5fd;
+    }
+    .conn-box {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      margin-top: 12px;
+    }
+    .sub-panel {
+      border-top: 1px solid var(--border);
+      padding-top: 10px;
+      margin-top: 10px;
+    }
+    .log-box {
+      background: #070c16;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      height: 190px;
+      overflow-y: auto;
+      font-family: Consolas, Monaco, monospace;
+      font-size: 0.78rem;
+      white-space: pre-wrap;
+    }
+    .log-line { margin-bottom: 4px; color: #cbd5e1; }
+    .log-time { color: #64748b; margin-right: 6px; }
+    .alert-card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--danger);
+      border-radius: 10px;
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+    .alert-card.CANCELLED { border-left-color: var(--warn); }
+    .alert-card.ACKNOWLEDGED { border-left-color: var(--ok); opacity: 0.88; }
+    .alert-card pre {
+      margin: 8px 0 0;
+      background: #0b1220;
+      padding: 10px;
+      border-radius: 6px;
+      white-space: pre-wrap;
+      font-family: Consolas, Monaco, monospace;
+      font-size: 0.78rem;
+      color: #dbeafe;
+    }
+    .tag {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 5px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      margin-right: 6px;
+    }
+    .tag.active { background: rgba(239, 68, 68, 0.2); color: #f87171; }
+    .tag.ack { background: rgba(16, 185, 129, 0.2); color: #34d399; }
+    .tag.cancel { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
+    a { color: #60a5fa; }
+    code { background: #0b1220; padding: 2px 6px; border-radius: 5px; font-size: 0.8rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Wearable Student Safety Device — Dashboard</h1>
+      <p>Real-Time Location &amp; Alert Console · Laptop, Phone (/mobile), or ESP32 USB Serial</p>
+    </div>
+    <div class="header-actions">
+      <span id="wsPill" class="ws-pill">WS: CONNECTING</span>
+      <button id="btnDeviceView" class="nav-btn active" onclick="switchView('device')">Device View</button>
+      <button id="btnAdminView" class="nav-btn" onclick="switchView('admin')">
+        Admin
+        <span id="adminUnreadBadge" class="badge-count">0</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- DEVICE / USER VIEW -->
+  <main id="deviceView" class="container">
+    <section class="card col-12">
+      <h2>
+        <span>Alert State Machine &amp; Real-Time Telemetry</span>
+        <span id="statusBadge" style="color:#93c5fd;">READY</span>
+      </h2>
+      <div class="fsm-strip" id="fsmStrip">
+        <div class="fsm-node" data-state="IDLE">IDLE</div>
+        <div class="fsm-node" data-state="ACTIVATING">ACTIVATING</div>
+        <div class="fsm-node" data-state="ACQUIRING_GPS">ACQUIRING_GPS</div>
+        <div class="fsm-node" data-state="SENDING">SENDING</div>
+        <div class="fsm-node" data-state="ALERTED">ALERTED</div>
+        <div class="fsm-node" data-state="CANCELLED">CANCELLED</div>
+      </div>
+      <div class="indicators">
+        <div class="stat-box">
+          <div class="stat-label">Active Buzzer (GPIO 25)</div>
+          <div class="stat-val" id="buzzerStat"><span class="dot"></span>OFF</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Real-Time Location (<span id="activeSrcLbl">AUTO</span>)</div>
+          <div class="stat-val" id="gpsStat">Waiting for real-time connection...</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card col-5">
+      <h2><span>Panic Button (GPIO 32)</span></h2>
+      <div class="panic-zone">
+        <button id="panicBtn" class="panic-btn">HOLD 1.5s<br/>SOS</button>
+        <div class="hold-bar-wrap"><div id="holdBar" class="hold-bar"></div></div>
+        <div class="row" style="justify-content:center;">
+          <button class="btn" onclick="triggerPress(400)">Test Short Press (0.4s)</button>
+          <button class="btn danger" onclick="triggerPress(1500)">Test Long Press (1.5s)</button>
+        </div>
+        <small style="color:var(--muted);text-align:center;">
+          Short press (&lt; 1.5 s) is ignored. Hold 1.5 s to send user info &amp; live location to Admin, or hold 1.5 s in ALERTED to cancel.
+        </small>
+      </div>
+    </section>
+
+    <section class="card col-7">
+      <h2><span>User Information &amp; Real-Time Location Source</span></h2>
+      <div class="field-grid">
+        <div>
+          <label class="field-label" for="inpName">Student / User Name</label>
+          <input type="text" id="inpName" value="Student Wearer" />
+        </div>
+        <div>
+          <label class="field-label" for="inpStudentId">Student ID</label>
+          <input type="text" id="inpStudentId" value="STU-001" />
+        </div>
+      </div>
+      <div style="margin-bottom:10px;">
+        <label class="field-label" for="inpNote">Additional User Info / Note</label>
+        <input type="text" id="inpNote" placeholder="e.g. Building / Backpack / Medical note" />
+      </div>
+      <div class="row">
+        <button class="btn primary" onclick="saveProfile()">Save User Info</button>
+        <span id="saveMsg" style="font-size:0.8rem;color:var(--ok);"></span>
+      </div>
+
+      <div class="conn-box">
+        <div style="font-size:0.8rem;font-weight:700;margin-bottom:8px;">Choose Real-Time Location Source</div>
+        <div class="source-tabs" id="sourceTabs">
+          <button class="src-tab active" data-mode="AUTO" onclick="setSourceMode('AUTO')">Auto (Any Live)</button>
+          <button class="src-tab" data-mode="LAPTOP_BROWSER" onclick="setSourceMode('LAPTOP_BROWSER')">Laptop / This Device</button>
+          <button class="src-tab" data-mode="PHONE_MOBILE" onclick="setSourceMode('PHONE_MOBILE')">Phone (/mobile)</button>
+          <button class="src-tab" data-mode="ESP32_SERIAL" onclick="setSourceMode('ESP32_SERIAL')">ESP32 (USB Serial)</button>
+        </div>
+
+        <!-- Option 1: Laptop / Current Browser -->
+        <div class="sub-panel" style="border-top:none;padding-top:2px;margin-top:0;">
+          <div style="font-size:0.78rem;color:var(--muted);margin-bottom:6px;"><strong>Laptop / This Browser:</strong></div>
+          <div class="row">
+            <button id="btnGeoWatch" class="btn ok" onclick="toggleBrowserGeo()">Use This Device's Location (GPS)</button>
+            <button class="btn" onclick="tryWindowsLocation()">Try Windows OS Location</button>
+            <span id="geoStatus" style="font-size:0.78rem;color:var(--muted);">Not streaming</span>
+          </div>
+        </div>
+
+        <!-- Option 2: Phone over LAN HTTPS -->
+        <div class="sub-panel">
+          <div style="font-size:0.78rem;color:var(--muted);margin-bottom:6px;">
+            <strong>Phone GPS (Same Wi-Fi):</strong> Open on your phone &amp; tap <em>Start Sharing Phone GPS</em>:
+          </div>
+          <div class="row">
+            <code id="phoneUrlCode">Detecting LAN URL...</code>
+            <button class="btn" onclick="copyPhoneUrl()">Copy Phone URL</button>
+            <span id="phoneConnStatus" style="font-size:0.78rem;color:var(--muted);">Waiting for phone</span>
+          </div>
+        </div>
+
+        <!-- Option 3: Physical ESP32 Serial -->
+        <div class="sub-panel">
+          <div style="font-size:0.78rem;color:var(--muted);margin-bottom:6px;"><strong>ESP32 + NEO-6M (USB Serial):</strong></div>
+          <div class="row">
+            <select id="selPortDev" style="width:230px;"></select>
+            <button class="btn primary" onclick="connectSerial('selPortDev')">Connect ESP32 Serial</button>
+            <button class="btn" onclick="disconnectSerial()">Disconnect</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card col-12">
+      <h2><span>Device Event Log</span></h2>
+      <div id="simLogBox" class="log-box"></div>
+    </section>
+  </main>
+
+  <!-- ADMIN VIEW -->
+  <main id="adminView" class="container hidden">
+    <section class="card col-12">
+      <h2>
+        <span>Admin Console — Live User Tracking &amp; Received Alerts</span>
+        <div class="row">
+          <button class="btn" onclick="clearResolved()">Clear Resolved</button>
+          <button class="btn primary" onclick="switchView('device')">Back to Device View</button>
+        </div>
+      </h2>
+      <div class="indicators" style="margin-bottom:14px;">
+        <div class="stat-box">
+          <div class="stat-label">Active Unacknowledged Alerts</div>
+          <div class="stat-val" id="adminActiveCount">0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Live Connected User Location</div>
+          <div class="stat-val" id="adminLiveLoc">Waiting for real-time GPS connection...</div>
+        </div>
+      </div>
+
+      <div id="adminAlertsList">
+        <div style="color:var(--muted);font-size:0.86rem;">
+          No incoming user alerts yet. When a user triggers the panic button (via Phone, Laptop, or ESP32), their info and real-time location appear here.
+        </div>
+      </div>
+    </section>
+
+    <section class="card col-12">
+      <h2>
+        <span>Physical ESP32 USB Serial Receiver (115200 baud)</span>
+        <span id="serialBadge" style="font-size:0.75rem;color:var(--muted);">DISCONNECTED</span>
+      </h2>
+      <div class="row" style="margin-bottom:10px;">
+        <select id="selPortAdmin" style="width:240px;"></select>
+        <button class="btn primary" onclick="connectSerial('selPortAdmin')">Connect ESP32</button>
+        <button class="btn" onclick="disconnectSerial()">Disconnect</button>
+        <input type="text" id="inpSerialCmd" placeholder="Send serial command to ESP32 (e.g. STATUS, HELP)" style="flex:1;" onkeydown="if(event.key==='Enter')sendSerialCmd()" />
+        <button class="btn" onclick="sendSerialCmd()">Send</button>
+      </div>
+      <div id="serialLogBox" class="log-box" style="height:150px;"></div>
+    </section>
+  </main>
+
+  <script>
+    let holdTimer = null;
+    let holdStart = 0;
+    let profileDirty = false;
+    let ws = null;
+    let geoWatchId = null;
+    let latestPhoneUrl = '';
+
+    const panicBtn = document.getElementById('panicBtn');
+    const holdBar = document.getElementById('holdBar');
+
+    ['inpName', 'inpStudentId', 'inpNote'].forEach(id => {
+      document.getElementById(id).addEventListener('input', () => { profileDirty = true; });
+    });
+
+    function switchView(view) {
+      const isAdmin = view === 'admin';
+      document.getElementById('deviceView').classList.toggle('hidden', isAdmin);
+      document.getElementById('adminView').classList.toggle('hidden', !isAdmin);
+      document.getElementById('btnDeviceView').classList.toggle('active', !isAdmin);
+      document.getElementById('btnAdminView').classList.toggle('active', isAdmin);
+    }
+
+    function connectWebSocket() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/ws`);
+      const pill = document.getElementById('wsPill');
+
+      ws.onopen = () => {
+        pill.textContent = 'WS: LIVE';
+        pill.className = 'ws-pill live';
+      };
+
+      ws.onmessage = (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          render(data.device, data.serial);
+        } catch (e) {}
+      };
+
+      ws.onclose = () => {
+        pill.textContent = 'WS: RECONNECTING';
+        pill.className = 'ws-pill';
+        setTimeout(connectWebSocket, 1500);
+      };
+    }
+
+    async function setSourceMode(mode) {
+      const data = await api('/api/location/source', 'POST', { mode });
+      render(data.device, data.serial);
+    }
+
+    async function tryWindowsLocation() {
+      const statusEl = document.getElementById('geoStatus');
+      statusEl.textContent = 'Checking Windows Location Services...';
+      statusEl.style.color = 'var(--warn)';
+      const data = await api('/api/location/laptop-os', 'POST');
+      statusEl.textContent = data.detail || 'Checked';
+      statusEl.style.color = data.ok ? 'var(--ok)' : 'var(--warn)';
+      render(data.device, data.serial);
+    }
+
+    function copyPhoneUrl() {
+      if (!latestPhoneUrl) return;
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(latestPhoneUrl);
+      }
+      const el = document.getElementById('phoneConnStatus');
+      el.textContent = 'Copied URL!';
+      el.style.color = 'var(--ok)';
+    }
+
+    function toggleBrowserGeo() {
+      const btn = document.getElementById('btnGeoWatch');
+      const statusEl = document.getElementById('geoStatus');
+
+      if (geoWatchId !== null) {
+        navigator.geolocation.clearWatch(geoWatchId);
+        geoWatchId = null;
+        btn.textContent = "Use This Device's Location (GPS)";
+        statusEl.textContent = 'Stopped';
+        statusEl.style.color = 'var(--muted)';
+        return;
+      }
+
+      if (!navigator.geolocation) {
+        statusEl.textContent = 'Browser Geolocation API unsupported';
+        statusEl.style.color = 'var(--danger)';
+        return;
+      }
+
+      statusEl.textContent = 'Requesting location permission...';
+      statusEl.style.color = 'var(--warn)';
+
+      geoWatchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          const lat = pos.coords.latitude;
+          const lon = pos.coords.longitude;
+          const acc = pos.coords.accuracy;
+          statusEl.textContent = `Live: ${lat.toFixed(5)}, ${lon.toFixed(5)} (±${Math.round(acc)} m)`;
+          statusEl.style.color = 'var(--ok)';
+          btn.textContent = 'Stop Device Location';
+
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+              type: 'live_location',
+              lat,
+              lon,
+              accuracy_m: acc,
+              source: 'Laptop / Browser GPS',
+              source_kind: 'LAPTOP_BROWSER'
+            }));
+          } else {
+            api('/api/location/live', 'POST', {
+              lat,
+              lon,
+              accuracy_m: acc,
+              source: 'Laptop / Browser GPS',
+              source_kind: 'LAPTOP_BROWSER'
+            });
+          }
+        },
+        (err) => {
+          statusEl.textContent = `Location error: ${err.message}`;
+          statusEl.style.color = 'var(--danger)';
+          navigator.geolocation.clearWatch(geoWatchId);
+          geoWatchId = null;
+          btn.textContent = "Use This Device's Location (GPS)";
+        },
+        { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 }
+      );
+    }
+
+    function startHold() {
+      if (holdTimer) return;
+      holdStart = Date.now();
+      holdTimer = setInterval(() => {
+        const elapsed = Date.now() - holdStart;
+        const pct = Math.min(100, (elapsed / 1500) * 100);
+        holdBar.style.width = pct + '%';
+        if (elapsed >= 1500) {
+          clearInterval(holdTimer);
+          holdTimer = null;
+          holdBar.style.width = '0%';
+          triggerPress(1500);
+        }
+      }, 40);
+    }
+
+    function cancelHold() {
+      if (!holdTimer) return;
+      const elapsed = Date.now() - holdStart;
+      clearInterval(holdTimer);
+      holdTimer = null;
+      holdBar.style.width = '0%';
+      if (elapsed < 1500) {
+        triggerPress(elapsed);
+      }
+    }
+
+    panicBtn.addEventListener('mousedown', startHold);
+    panicBtn.addEventListener('mouseup', cancelHold);
+    panicBtn.addEventListener('mouseleave', cancelHold);
+    panicBtn.addEventListener('touchstart', (e) => { e.preventDefault(); startHold(); });
+    panicBtn.addEventListener('touchend', (e) => { e.preventDefault(); cancelHold(); });
+
+    async function api(path, method = 'GET', body = null) {
+      const opts = { method, headers: { 'Content-Type': 'application/json' } };
+      if (body) opts.body = JSON.stringify(body);
+      const res = await fetch(path, opts);
+      return res.json();
+    }
+
+    async function triggerPress(durationMs) {
+      const data = await api('/api/user/button', 'POST', { duration_ms: durationMs });
+      render(data.device, data.serial);
+    }
+
+    async function saveProfile() {
+      const data = await api('/api/user/profile', 'POST', {
+        student_name: document.getElementById('inpName').value,
+        student_id: document.getElementById('inpStudentId').value,
+        note: document.getElementById('inpNote').value
+      });
+      profileDirty = false;
+      const msg = document.getElementById('saveMsg');
+      msg.textContent = 'Saved';
+      setTimeout(() => { msg.textContent = ''; }, 2000);
+      render(data.device, data.serial);
+    }
+
+    async function ackAlert(id) {
+      const data = await api('/api/admin/ack/' + id, 'POST');
+      render(data.device, data.serial);
+    }
+
+    async function clearResolved() {
+      const data = await api('/api/admin/clear', 'POST');
+      render(data.device, data.serial);
+    }
+
+    async function connectSerial(selectId) {
+      const port = document.getElementById(selectId).value;
+      if (!port) return;
+      const data = await api('/api/serial/connect', 'POST', { port, baud: 115200 });
+      render(data.device, data.serial);
+    }
+
+    async function disconnectSerial() {
+      const data = await api('/api/serial/disconnect', 'POST');
+      render(data.device, data.serial);
+    }
+
+    async function sendSerialCmd() {
+      const inp = document.getElementById('inpSerialCmd');
+      if (!inp.value.trim()) return;
+      const data = await api('/api/serial/send', 'POST', { command: inp.value });
+      inp.value = '';
+      render(data.device, data.serial);
+    }
+
+    function esc(s) {
+      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function formatLiveFix(gps) {
+      if (!gps || !gps.has_fix || !gps.last_known) {
+        return '<span style="color:var(--muted);">Waiting for real-time GPS connection...</span>';
+      }
+      const lk = gps.last_known;
+      const url = `https://maps.google.com/?q=${lk.lat.toFixed(6)},${lk.lon.toFixed(6)}`;
+      const acc = lk.accuracy_m !== null && lk.accuracy_m !== undefined ? ` ±${lk.accuracy_m}m` : '';
+      return `${lk.lat.toFixed(6)}, ${lk.lon.toFixed(6)} <small style="color:var(--muted);">(${esc(lk.source)}${acc}, ${gps.last_fix_age_s}s ago)</small> · <a href="${url}" target="_blank">Map</a>`;
+    }
+
+    function render(dev, ser) {
+      if (dev) {
+        document.querySelectorAll('#fsmStrip .fsm-node').forEach(el => {
+          const st = el.dataset.state;
+          el.className = 'fsm-node ' + st + (dev.state === st ? ' active' : '');
+        });
+
+        let badge = dev.status_badge;
+        if (dev.state === 'ACQUIRING_GPS') badge += ` (${dev.remaining_gps_s}s left)`;
+        if (dev.state === 'ALERTED') badge += ` (Buzzer: ${dev.remaining_buzzer_s}s)`;
+        document.getElementById('statusBadge').textContent = badge;
+
+        document.getElementById('buzzerStat').innerHTML = dev.buzzer_on
+          ? '<span class="dot on"></span>SOUNDING'
+          : '<span class="dot"></span>OFF';
+
+        const pref = dev.gps.preferred_source || 'AUTO';
+        document.getElementById('activeSrcLbl').textContent = pref;
+        document.querySelectorAll('#sourceTabs .src-tab').forEach(btn => {
+          btn.classList.toggle('active', btn.dataset.mode === pref);
+        });
+
+        if (dev.gps.phone_url) {
+          latestPhoneUrl = dev.gps.phone_url;
+          document.getElementById('phoneUrlCode').textContent = dev.gps.phone_url;
+        }
+        const phoneStatusEl = document.getElementById('phoneConnStatus');
+        if (dev.gps.phone_connected && dev.gps.phone_fix) {
+          phoneStatusEl.textContent = `Phone live: ${dev.gps.phone_fix.lat.toFixed(5)}, ${dev.gps.phone_fix.lon.toFixed(5)}`;
+          phoneStatusEl.style.color = 'var(--ok)';
+        } else {
+          phoneStatusEl.textContent = 'Waiting for phone';
+          phoneStatusEl.style.color = 'var(--muted)';
+        }
+
+        document.getElementById('gpsStat').innerHTML = formatLiveFix(dev.gps);
+        document.getElementById('adminLiveLoc').innerHTML = formatLiveFix(dev.gps);
+
+        if (!profileDirty && dev.user_profile) {
+          document.getElementById('inpName').value = dev.user_profile.student_name;
+          document.getElementById('inpStudentId').value = dev.user_profile.student_id;
+          document.getElementById('inpNote').value = dev.user_profile.note;
+        }
+
+        const unread = dev.admin.unread_count || 0;
+        const badgeEl = document.getElementById('adminUnreadBadge');
+        badgeEl.textContent = unread;
+        badgeEl.classList.toggle('show', unread > 0);
+        document.getElementById('adminActiveCount').textContent = unread;
+
+        const alerts = dev.admin.alerts || [];
+        const listEl = document.getElementById('adminAlertsList');
+        if (alerts.length === 0) {
+          listEl.innerHTML = '<div style="color:var(--muted);font-size:0.86rem;">No incoming user alerts yet. When a user triggers the panic button (via Phone, Laptop, or ESP32), their info and real-time location appear here.</div>';
+        } else {
+          listEl.innerHTML = alerts.map(a => {
+            const tagCls = a.status === 'ACKNOWLEDGED' ? 'ack' : (a.status === 'CANCELLED' ? 'cancel' : 'active');
+            const coordsText = (a.lat !== null && a.lon !== null)
+              ? `${a.lat.toFixed(6)}, ${a.lon.toFixed(6)} (<a href="${a.maps_url}" target="_blank">View on Google Maps</a>)`
+              : 'Location unavailable (no live GPS fix connected)';
+            const ackBtn = !a.acknowledged && a.status === 'ACTIVE'
+              ? `<button class="btn ok" onclick="ackAlert(${a.id})">Acknowledge</button>`
+              : '';
+            return `<div class="alert-card ${esc(a.status)}">
+              <div class="row" style="justify-content:space-between;">
+                <div>
+                  <span class="tag ${tagCls}">${esc(a.type)} · ${esc(a.status)}</span>
+                  <strong>${esc(a.student_name)}</strong> (${esc(a.student_id)})
+                  <span style="color:var(--muted);font-size:0.8rem;"> · ${esc(a.timestamp)} · Source: ${esc(a.source)}</span>
+                </div>
+                ${ackBtn}
+              </div>
+              <div style="margin-top:8px;font-size:0.84rem;">
+                <div><strong>User Info / Note:</strong> ${esc(a.note || '—')}</div>
+                <div><strong>Location:</strong> ${coordsText}</div>
+              </div>
+              <pre>${esc(a.message)}</pre>
+            </div>`;
+          }).join('');
+        }
+
+        const logBox = document.getElementById('simLogBox');
+        const atBottom = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 20;
+        logBox.innerHTML = dev.logs.map(l =>
+          `<div class="log-line"><span class="log-time">[${esc(l.time)}]</span>${esc(l.text)}</div>`
+        ).join('');
+        if (atBottom) logBox.scrollTop = logBox.scrollHeight;
+      }
+
+      if (ser) {
+        const sBadge = document.getElementById('serialBadge');
+        if (ser.connected) {
+          sBadge.textContent = `CONNECTED (${ser.port}) · ${ser.last_status}`;
+          sBadge.style.color = '#34d399';
+        } else {
+          sBadge.textContent = 'DISCONNECTED';
+          sBadge.style.color = 'var(--muted)';
+        }
+
+        const ports = ser.available_ports || [];
+        const optionsHtml = ports.length
+          ? ports.map(p => `<option value="${esc(p.device)}">${esc(p.device)} — ${esc(p.description)}</option>`).join('')
+          : '<option value="">No COM ports detected</option>';
+
+        ['selPortDev', 'selPortAdmin'].forEach(id => {
+          const sel = document.getElementById(id);
+          const prev = sel.value;
+          sel.innerHTML = optionsHtml;
+          if (prev && ports.some(p => p.device === prev)) sel.value = prev;
+        });
+
+        const sBox = document.getElementById('serialLogBox');
+        sBox.innerHTML = (ser.logs || []).map(l =>
+          `<div class="log-line"><span class="log-time">[${esc(l.time)}]</span>${esc(l.text)}</div>`
+        ).join('');
+        sBox.scrollTop = sBox.scrollHeight;
+      }
+    }
+
+    async function fallbackPoll() {
+      try {
+        const data = await api('/api/state');
+        render(data.device, data.serial);
+      } catch (e) {}
+    }
+
+    connectWebSocket();
+    fallbackPoll();
+    setInterval(fallbackPoll, 3000);
+  </script>
+</body>
+</html>
