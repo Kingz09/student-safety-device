@@ -448,19 +448,7 @@
           </div>
         </div>
 
-        <!-- Option 2: Phone over LAN HTTPS -->
-        <div class="sub-panel">
-          <div style="font-size:0.78rem;color:var(--muted);margin-bottom:6px;">
-            <strong>Phone GPS (Same Wi-Fi):</strong> Open on your phone &amp; tap <em>Start Sharing Phone GPS</em>:
-          </div>
-          <div class="row">
-            <code id="phoneUrlCode">Detecting LAN URL...</code>
-            <button class="btn" onclick="copyPhoneUrl()">Copy Phone URL</button>
-            <span id="phoneConnStatus" style="font-size:0.78rem;color:var(--muted);">Waiting for phone</span>
-          </div>
-        </div>
-
-        <!-- Option 3: Physical ESP32 Serial -->
+        <!-- Option 2: Physical ESP32 Serial -->
         <div class="sub-panel">
           <div style="font-size:0.78rem;color:var(--muted);margin-bottom:6px;"><strong>ESP32 + NEO-6M (USB Serial):</strong></div>
           <div class="row">
@@ -550,7 +538,6 @@
     let profileDirty = false;
     let ws = null;
     let geoWatchId = null;
-    let latestPhoneUrl = '';
     let adminToken = sessionStorage.getItem('adminToken') || '';
 
     const panicBtn = document.getElementById('panicBtn');
@@ -606,16 +593,6 @@
       statusEl.textContent = data.detail || 'Checked';
       statusEl.style.color = data.ok ? 'var(--ok)' : 'var(--warn)';
       render(data.device, data.serial);
-    }
-
-    function copyPhoneUrl() {
-      if (!latestPhoneUrl) return;
-      if (navigator.clipboard) {
-        navigator.clipboard.writeText(latestPhoneUrl);
-      }
-      const el = document.getElementById('phoneConnStatus');
-      el.textContent = 'Copied URL!';
-      el.style.color = 'var(--ok)';
     }
 
     function toggleBrowserGeo() {
@@ -857,22 +834,6 @@
         document.querySelectorAll('#sourceTabs .src-tab').forEach(btn => {
           btn.classList.toggle('active', btn.dataset.mode === pref);
         });
-
-        if (location.protocol === 'https:') {
-          latestPhoneUrl = `${location.origin}/mobile`;
-          document.getElementById('phoneUrlCode').textContent = latestPhoneUrl;
-        } else if (dev.gps.phone_url) {
-          latestPhoneUrl = dev.gps.phone_url;
-          document.getElementById('phoneUrlCode').textContent = dev.gps.phone_url;
-        }
-        const phoneStatusEl = document.getElementById('phoneConnStatus');
-        if (dev.gps.phone_connected && dev.gps.phone_fix) {
-          phoneStatusEl.textContent = `Phone live: ${dev.gps.phone_fix.lat.toFixed(5)}, ${dev.gps.phone_fix.lon.toFixed(5)}`;
-          phoneStatusEl.style.color = 'var(--ok)';
-        } else {
-          phoneStatusEl.textContent = 'Waiting for phone';
-          phoneStatusEl.style.color = 'var(--muted)';
-        }
 
         document.getElementById('gpsStat').innerHTML = formatLiveFix(dev.gps);
         document.getElementById('adminLiveLoc').innerHTML = formatLiveFix(dev.gps);
