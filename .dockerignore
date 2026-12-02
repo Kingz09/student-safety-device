@@ -1,0 +1,12 @@
+.git/
+.pio/
+.vscode/
+__pycache__/
+*.py[cod]
+dashboard/.certs/
+web-dashboard/
+include/
+src/
+test/
+*.db
+*.sqlite*

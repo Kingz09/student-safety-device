@@ -779,7 +779,10 @@
           btn.classList.toggle('active', btn.dataset.mode === pref);
         });
 
-        if (dev.gps.phone_url) {
+        if (location.protocol === 'https:') {
+          latestPhoneUrl = `${location.origin}/mobile`;
+          document.getElementById('phoneUrlCode').textContent = latestPhoneUrl;
+        } else if (dev.gps.phone_url) {
           latestPhoneUrl = dev.gps.phone_url;
           document.getElementById('phoneUrlCode').textContent = dev.gps.phone_url;
         }
