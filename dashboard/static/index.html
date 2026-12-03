@@ -404,7 +404,13 @@
     </section>
 
     <section class="card col-7">
-      <h2><span>User Information &amp; Real-Time Location Source</span></h2>
+      <h2>
+        <span>User Information &amp; Real-Time Location Source</span>
+        <div class="row">
+          <span id="clientIdBadge" style="font-size:0.74rem;color:var(--muted);"></span>
+          <button class="btn" style="padding:4px 9px;font-size:0.75rem;" onclick="switchStudentDevice()">New Student</button>
+        </div>
+      </h2>
       <div class="field-grid">
         <div>
           <label class="field-label" for="inpName">Student / User Name</label>
@@ -491,15 +497,22 @@
           <div class="stat-val" id="adminActiveCount">0</div>
         </div>
         <div class="stat-box">
-          <div class="stat-label">Live Connected User Location</div>
-          <div class="stat-val" id="adminLiveLoc">Waiting for real-time GPS connection...</div>
+          <div class="stat-label">Connected School Students</div>
+          <div class="stat-val" id="adminStudentCount">0</div>
         </div>
       </div>
 
       <div id="adminAlertsList">
         <div style="color:var(--muted);font-size:0.86rem;">
-          No incoming user alerts yet. When a user triggers the panic button (via Phone, Laptop, or ESP32), their info and real-time location appear here.
+          No incoming user alerts yet. When a student triggers the panic button (via Phone, Laptop, or ESP32), their info and real-time location appear here.
         </div>
+      </div>
+    </section>
+
+    <section class="card col-12">
+      <h2><span>Registered / Connected Students</span></h2>
+      <div id="adminStudentsList" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px;">
+        <div style="color:var(--muted);font-size:0.84rem;">No students connected yet.</div>
       </div>
     </section>
 
@@ -519,6 +532,11 @@
     let profileDirty = false;
     let ws = null;
     let geoWatchId = null;
+    let clientId = localStorage.getItem('studentClientId');
+    if (!clientId) {
+      clientId = 'stu-' + Math.random().toString(36).slice(2, 8);
+      localStorage.setItem('studentClientId', clientId);
+    }
     let adminToken = localStorage.getItem('adminToken') || '';
     let adminExpiresAtMs = 0;
     let adminRingEnabled = localStorage.getItem('adminRingEnabled') !== 'false';
@@ -664,10 +682,21 @@
       evaluateAdminNotifications();
     }
 
+    function switchStudentDevice() {
+      clientId = 'stu-' + Math.random().toString(36).slice(2, 8);
+      localStorage.setItem('studentClientId', clientId);
+      profileDirty = false;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'register_client', client_id: clientId }));
+      }
+      fallbackPoll();
+    }
+
     function connectWebSocket() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const qs = adminToken ? `?token=${encodeURIComponent(adminToken)}` : '';
-      ws = new WebSocket(`${proto}//${location.host}/ws${qs}`);
+      const params = new URLSearchParams({ client_id: clientId });
+      if (adminToken) params.set('token', adminToken);
+      ws = new WebSocket(`${proto}//${location.host}/ws?${params.toString()}`);
       const pill = document.getElementById('wsPill');
 
       ws.onopen = () => {
@@ -738,6 +767,7 @@
           if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({
               type: 'live_location',
+              client_id: clientId,
               lat,
               lon,
               accuracy_m: acc,
@@ -799,7 +829,10 @@
     panicBtn.addEventListener('touchend', (e) => { e.preventDefault(); cancelHold(); });
 
     async function api(path, method = 'GET', body = null) {
-      const headers = { 'Content-Type': 'application/json' };
+      const headers = {
+        'Content-Type': 'application/json',
+        'X-Client-Id': clientId
+      };
       if (adminToken) headers['X-Admin-Token'] = adminToken;
       const opts = { method, headers };
       if (body) opts.body = JSON.stringify(body);
@@ -825,7 +858,10 @@
       try {
         const res = await fetch('/api/admin/login', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Client-Id': clientId
+          },
           body: JSON.stringify({ password: pwdEl.value })
         });
         const data = await res.json();
@@ -950,7 +986,8 @@
         });
 
         document.getElementById('gpsStat').innerHTML = formatLiveFix(dev.gps);
-        document.getElementById('adminLiveLoc').innerHTML = formatLiveFix(dev.gps);
+        const cidBadge = document.getElementById('clientIdBadge');
+        if (cidBadge) cidBadge.textContent = `Device: ${dev.client_id || clientId}`;
 
         if (!profileDirty && dev.user_profile) {
           document.getElementById('inpName').value = dev.user_profile.student_name;
@@ -963,6 +1000,7 @@
         badgeEl.textContent = unread;
         badgeEl.classList.toggle('show', unread > 0);
         document.getElementById('adminActiveCount').textContent = unread;
+        document.getElementById('adminStudentCount').textContent = dev.admin.student_count || 0;
 
         const isLocked = dev.admin.locked !== false || !adminToken;
         if (dev.admin.locked && adminToken) {
@@ -1014,6 +1052,26 @@
                 <div><strong>Location:</strong> ${coordsText}</div>
               </div>
               <pre>${esc(a.message)}</pre>
+            </div>`;
+          }).join('');
+        }
+
+        const studentsEl = document.getElementById('adminStudentsList');
+        const students = dev.admin.students || [];
+        if (students.length === 0) {
+          studentsEl.innerHTML = '<div style="color:var(--muted);font-size:0.84rem;">No students connected yet.</div>';
+        } else {
+          studentsEl.innerHTML = students.map(st => {
+            const stateColor = st.state === 'ALERTED' || st.state === 'SENDING' ? '#f87171' : (st.state === 'IDLE' ? '#34d399' : '#fbbf24');
+            return `<div class="stat-box">
+              <div class="row" style="justify-content:space-between;">
+                <strong>${esc(st.user_profile.student_name)} (${esc(st.user_profile.student_id)})</strong>
+                <span style="font-size:0.74rem;font-weight:700;color:${stateColor};">${esc(st.state)}</span>
+              </div>
+              <div style="font-size:0.78rem;color:var(--muted);margin-top:4px;">
+                Device: ${esc(st.client_id)}${st.user_profile.note ? ' · ' + esc(st.user_profile.note) : ''}
+              </div>
+              <div style="font-size:0.8rem;margin-top:6px;">${formatLiveFix(st.gps)}</div>
             </div>`;
           }).join('');
         }

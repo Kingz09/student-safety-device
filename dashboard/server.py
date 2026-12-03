@@ -1,10 +1,12 @@
 """
-Real-Time Web Dashboard & USB Serial Bridge for the ESP32 Wearable Student Safety Device.
+Multi-Student Real-Time Web Dashboard & USB Serial Bridge for the
+ESP32 Wearable Student Safety Device.
 
-Supports three real-time location sources (zero simulated coordinates):
-  1. LAPTOP_BROWSER: Current browser / laptop via navigator.geolocation or Windows Location API
-  2. PHONE_MOBILE:   Phone connected over LAN HTTPS (/mobile) streaming phone GPS over WebSocket
-  3. ESP32_SERIAL:   Physical ESP32 + NEO-6M over USB Serial (115200 baud)
+Supports many concurrent students across phones, laptops, and ESP32 units:
+  - Each student device/browser identifies via X-Client-Id (or ?client_id= on /ws)
+    and maintains an isolated profile, GPS stream, panic button state machine, and buzzer.
+  - A central Admin Console (password-protected, 30-min HMAC session) receives ALL
+    students' emergency alerts, live GPS locations, connected student roster, and logs.
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
@@ -46,13 +48,29 @@ ADMIN_TOKEN_SECRET = (
     or hashlib.sha256(f"student-safety-admin:{ADMIN_PASSWORD}".encode("utf-8")).hexdigest()
 )
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+DATA_DIR = BASE_DIR / "data"
+STATE_FILE = DATA_DIR / "school_state.json"
+
+VALID_SOURCE_MODES = {"AUTO", "LAPTOP_BROWSER", "PHONE_MOBILE", "ESP32_SERIAL"}
 
 _main_loop: Optional[asyncio.AbstractEventLoop] = None
-_ws_clients: Dict[WebSocket, Optional[str]] = {}
+_ws_clients: Dict[WebSocket, Dict[str, Optional[str]]] = {}
 _ws_lock = threading.Lock()
-_revoked_tokens: Set[str] = set()
+_revoked_tokens: set[str] = set()
 _auth_lock = threading.Lock()
+
+
+def get_lan_ip() -> Optional[str]:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return None
 
 
 def create_admin_token() -> tuple[str, int]:
@@ -98,33 +116,16 @@ def verify_admin_token(token: Optional[str]) -> bool:
 
 def require_admin_token(x_admin_token: Optional[str]) -> None:
     if not verify_admin_token(x_admin_token):
-        raise HTTPException(status_code=401, detail="Admin authentication required or session expired")
+        raise HTTPException(
+            status_code=401, detail="Admin authentication required or session expired"
+        )
 
 
-def get_lan_ip() -> Optional[str]:
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        return None
-
-
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    global _main_loop
-    _main_loop = asyncio.get_running_loop()
-    yield
-    _main_loop = None
-
-
-app = FastAPI(
-    title="Student Safety Device Dashboard",
-    version="1.3.0",
-    lifespan=lifespan,
-)
+def sanitize_client_id(raw: Optional[str]) -> str:
+    if not raw:
+        return "default-student"
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]", "", raw.strip())[:48]
+    return cleaned or "default-student"
 
 
 def format_elapsed(seconds: float) -> str:
@@ -175,64 +176,191 @@ def build_cancelled_sms() -> str:
     return "Alert cancelled: The student has cancelled the previous panic alert."
 
 
-VALID_SOURCE_MODES = {"AUTO", "LAPTOP_BROWSER", "PHONE_MOBILE", "ESP32_SERIAL"}
-
-
-class DeviceState:
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
+class StudentSession:
+    def __init__(self, client_id: str) -> None:
+        self.client_id = client_id
         self.state = "IDLE"
         self.status_badge = "READY"
         self.buzzer_on = False
         self.state_entered_ts = time.time()
+        self.last_seen_ts = time.time()
 
+        short_tag = client_id[-4:].upper() if len(client_id) >= 4 else client_id.upper()
         self.user_profile: Dict[str, str] = {
-            "student_name": "Student Wearer",
-            "student_id": "STU-001",
+            "student_name": f"Student {short_tag}",
+            "student_id": f"STU-{short_tag}",
             "note": "",
         }
 
-        # Selected location source mode: AUTO, LAPTOP_BROWSER, PHONE_MOBILE, ESP32_SERIAL
         self.preferred_source = "AUTO"
         self.last_known_fix: Optional[Dict[str, Any]] = None
         self.source_fixes: Dict[str, Dict[str, Any]] = {}
 
+        self.cancel_flag = False
+        self.sent_in_current_alert = 0
+
+    def has_fresh_fix(self, now_ts: float) -> bool:
+        if self.last_known_fix is None:
+            return False
+        return (now_ts - self.last_known_fix["ts"]) <= LIVE_FIX_STALE_S
+
+    def to_persisted(self) -> Dict[str, Any]:
+        return {
+            "client_id": self.client_id,
+            "user_profile": dict(self.user_profile),
+            "preferred_source": self.preferred_source,
+            "last_known_fix": dict(self.last_known_fix) if self.last_known_fix else None,
+            "last_seen_ts": self.last_seen_ts,
+        }
+
+    @classmethod
+    def from_persisted(cls, data: Dict[str, Any]) -> "StudentSession":
+        cid = sanitize_client_id(data.get("client_id"))
+        s = cls(cid)
+        prof = data.get("user_profile") or {}
+        if prof.get("student_name"):
+            s.user_profile["student_name"] = str(prof["student_name"])
+        if prof.get("student_id"):
+            s.user_profile["student_id"] = str(prof["student_id"])
+        s.user_profile["note"] = str(prof.get("note", ""))
+        pref = data.get("preferred_source")
+        if pref in VALID_SOURCE_MODES:
+            s.preferred_source = pref
+        if isinstance(data.get("last_known_fix"), dict):
+            s.last_known_fix = dict(data["last_known_fix"])
+        if isinstance(data.get("last_seen_ts"), (int, float)):
+            s.last_seen_ts = float(data["last_seen_ts"])
+        return s
+
+    def to_public_device_dict(self, now_ts: float) -> Dict[str, Any]:
+        remaining_buzzer = 0
+        remaining_gps = 0
+        if self.state == "ALERTED":
+            remaining_buzzer = max(0, int(BUZZER_TIMEOUT_S - (now_ts - self.state_entered_ts)))
+        elif self.state == "ACQUIRING_GPS":
+            remaining_gps = max(0, int(GPS_TIMEOUT_S - (now_ts - self.state_entered_ts)))
+
+        fix = dict(self.last_known_fix) if self.last_known_fix else None
+        fix_age = int(now_ts - fix["ts"]) if fix else None
+        fix_fresh = fix_age is not None and fix_age <= LIVE_FIX_STALE_S
+
+        return {
+            "client_id": self.client_id,
+            "state": self.state,
+            "status_badge": self.status_badge,
+            "buzzer_on": self.buzzer_on,
+            "remaining_buzzer_s": remaining_buzzer,
+            "remaining_gps_s": remaining_gps,
+            "user_profile": dict(self.user_profile),
+            "gps": {
+                "preferred_source": self.preferred_source,
+                "has_fix": fix is not None,
+                "is_fresh": fix_fresh,
+                "last_known": fix,
+                "last_fix_age_s": fix_age,
+            },
+        }
+
+
+class SchoolHub:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.students: Dict[str, StudentSession] = {}
         self.admin_alerts: List[Dict[str, Any]] = []
         self._next_alert_id = 1
         self.logs: List[Dict[str, str]] = []
-        self._cancel_flag = False
-        self._sent_in_current_alert = 0
+        self._load_persisted()
+        if not self.logs:
+            self.add_log(
+                "[SYSTEM] Multi-student safety hub ready. Students can connect from any phone, laptop, or ESP32."
+            )
 
-        self.add_log(
-            "[STATUS:READY] Waiting for real-time location (Laptop/Browser, Phone /mobile, or ESP32 USB Serial)."
-        )
+    def _load_persisted(self) -> None:
+        if not STATE_FILE.exists():
+            return
+        try:
+            raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            for item in raw.get("students", []):
+                s = StudentSession.from_persisted(item)
+                self.students[s.client_id] = s
+            alerts = raw.get("admin_alerts", [])
+            if isinstance(alerts, list):
+                self.admin_alerts = alerts[:100]
+                max_id = max((int(a.get("id", 0)) for a in self.admin_alerts), default=0)
+                self._next_alert_id = max_id + 1
+        except Exception:
+            pass
+
+    def _save_persisted_locked(self) -> None:
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "students": [s.to_persisted() for s in self.students.values()],
+                "admin_alerts": self.admin_alerts[:100],
+            }
+            STATE_FILE.write_text(json.dumps(payload), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _get_or_create_locked(self, client_id: str) -> StudentSession:
+        cid = sanitize_client_id(client_id)
+        if cid not in self.students:
+            self.students[cid] = StudentSession(cid)
+        s = self.students[cid]
+        s.last_seen_ts = time.time()
+        return s
+
+    def ensure_student(self, client_id: str) -> None:
+        with self.lock:
+            is_new = sanitize_client_id(client_id) not in self.students
+            s = self._get_or_create_locked(client_id)
+            if is_new:
+                self.add_log(
+                    f"[{s.user_profile['student_id']}] Device connected ({s.client_id})"
+                )
+                self._save_persisted_locked()
 
     def add_log(self, text: str) -> None:
         ts = time.strftime("%H:%M:%S")
         self.logs.append({"time": ts, "text": text})
-        if len(self.logs) > 200:
-            self.logs = self.logs[-200:]
+        if len(self.logs) > 300:
+            self.logs = self.logs[-300:]
 
-    def set_preferred_source(self, mode: str) -> None:
+    def set_preferred_source(self, client_id: str, mode: str) -> None:
         if mode not in VALID_SOURCE_MODES:
             raise HTTPException(status_code=400, detail=f"Invalid location source mode: {mode}")
         with self.lock:
-            self.preferred_source = mode
+            s = self._get_or_create_locked(client_id)
+            s.preferred_source = mode
             if mode == "AUTO":
-                # Pick newest fix across all sources if any exist
                 newest = None
-                for f in self.source_fixes.values():
+                for f in s.source_fixes.values():
                     if newest is None or f["ts"] > newest["ts"]:
                         newest = f
-                self.last_known_fix = dict(newest) if newest else None
+                s.last_known_fix = dict(newest) if newest else s.last_known_fix
             else:
-                self.last_known_fix = (
-                    dict(self.source_fixes[mode]) if mode in self.source_fixes else None
-                )
-            self.add_log(f"[GPS] Active location source set to {mode}")
+                s.last_known_fix = dict(s.source_fixes[mode]) if mode in s.source_fixes else None
+            self.add_log(f"[{s.user_profile['student_id']}] Location source -> {mode}")
+            self._save_persisted_locked()
+
+    def update_profile(
+        self, client_id: str, student_name: str, student_id: str, note: str
+    ) -> None:
+        with self.lock:
+            s = self._get_or_create_locked(client_id)
+            if student_name.strip():
+                s.user_profile["student_name"] = student_name.strip()
+            if student_id.strip():
+                s.user_profile["student_id"] = student_id.strip()
+            s.user_profile["note"] = note.strip()
+            self.add_log(
+                f"[{s.user_profile['student_id']}] Updated profile: {s.user_profile['student_name']}"
+            )
+            self._save_persisted_locked()
 
     def update_live_fix(
         self,
+        client_id: str,
         lat: float,
         lon: float,
         source: str,
@@ -241,6 +369,7 @@ class DeviceState:
         sats: Optional[int] = None,
     ) -> None:
         with self.lock:
+            s = self._get_or_create_locked(client_id)
             fix = {
                 "lat": float(lat),
                 "lon": float(lon),
@@ -250,19 +379,21 @@ class DeviceState:
                 "accuracy_m": round(accuracy_m, 1) if accuracy_m is not None else None,
                 "sats": sats,
             }
-            first_for_kind = source_kind not in self.source_fixes
-            self.source_fixes[source_kind] = fix
+            first_for_kind = source_kind not in s.source_fixes
+            s.source_fixes[source_kind] = fix
 
-            if self.preferred_source in ("AUTO", source_kind):
-                self.last_known_fix = dict(fix)
+            if s.preferred_source in ("AUTO", source_kind):
+                s.last_known_fix = dict(fix)
 
             if first_for_kind:
                 self.add_log(
-                    f"[GPS] Live location connected via {source}: {lat:.6f}, {lon:.6f}"
+                    f"[{s.user_profile['student_id']} / {s.user_profile['student_name']}] Live GPS via {source}: {lat:.6f}, {lon:.6f}"
                 )
+            self._save_persisted_locked()
 
-    def push_admin_alert(
+    def push_admin_alert_locked(
         self,
+        student: StudentSession,
         alert_type: str,
         message: str,
         fix: Optional[Dict[str, Any]],
@@ -277,13 +408,14 @@ class DeviceState:
         )
         entry = {
             "id": self._next_alert_id,
+            "client_id": student.client_id,
             "time": time.strftime("%H:%M:%S"),
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
             "type": alert_type,
             "status": "CANCELLED" if alert_type == "CANCELLED" else "ACTIVE",
-            "student_name": self.user_profile["student_name"],
-            "student_id": self.user_profile["student_id"],
-            "note": self.user_profile["note"],
+            "student_name": student.user_profile["student_name"],
+            "student_id": student.user_profile["student_id"],
+            "note": student.user_profile["note"],
             "lat": round(lat, 6) if lat is not None else None,
             "lon": round(lon, 6) if lon is not None else None,
             "accuracy_m": fix.get("accuracy_m") if fix else None,
@@ -297,130 +429,147 @@ class DeviceState:
         self.admin_alerts.insert(0, entry)
         if len(self.admin_alerts) > 100:
             self.admin_alerts = self.admin_alerts[:100]
+        self._save_persisted_locked()
 
-    def press_button(self, duration_ms: int) -> str:
+    def press_button(self, client_id: str, duration_ms: int) -> str:
         with self.lock:
+            s = self._get_or_create_locked(client_id)
+            tag = f"{s.user_profile['student_id']} / {s.user_profile['student_name']}"
+
             if duration_ms < 1500:
-                self.add_log(f"[BUTTON] Short press ({duration_ms} ms) ignored (< 1500 ms threshold)")
+                self.add_log(f"[{tag}] Short press ({duration_ms} ms) ignored (< 1500 ms)")
                 return "SHORT_IGNORED"
 
-            if self.state == "IDLE":
-                self._cancel_flag = False
-                self._sent_in_current_alert = 0
-                self.state = "ACTIVATING"
-                self.status_badge = "ACTIVATING"
-                self.buzzer_on = True
-                self.state_entered_ts = time.time()
-                self.add_log("[STATUS:ACTIVATING] Panic long-press detected (1.5 s)")
-                self.state = "ACQUIRING_GPS"
-                self.status_badge = "GPS_ACQUIRING"
-                self.add_log("[STATUS:GPS_ACQUIRING] Checking real-time GPS stream (up to 30 s)...")
-                threading.Thread(target=self._run_alert_workflow, daemon=True).start()
+            if s.state == "IDLE":
+                s.cancel_flag = False
+                s.sent_in_current_alert = 0
+                s.state = "ACTIVATING"
+                s.status_badge = "ACTIVATING"
+                s.buzzer_on = True
+                s.state_entered_ts = time.time()
+                self.add_log(f"[{tag}] [STATUS:ACTIVATING] Panic long-press detected (1.5 s)")
+                s.state = "ACQUIRING_GPS"
+                s.status_badge = "GPS_ACQUIRING"
+                self.add_log(f"[{tag}] [STATUS:GPS_ACQUIRING] Checking real-time GPS stream (up to 30 s)...")
+                threading.Thread(
+                    target=self._run_alert_workflow, args=(s.client_id,), daemon=True
+                ).start()
                 return "ACTIVATED"
 
-            if self.state in ("ACQUIRING_GPS", "SENDING", "ALERTED"):
-                self._cancel_flag = True
-                self.buzzer_on = False
-                self.status_badge = "CANCELLED"
-                if self.state == "ACQUIRING_GPS" and self._sent_in_current_alert == 0:
-                    self.state = "IDLE"
-                    self.status_badge = "READY"
-                    self.add_log("[STATUS:CANCELLED] Cancelled before alert dispatch")
-                elif self.state == "ALERTED":
-                    self.state = "CANCELLED"
-                    self.add_log("[STATUS:CANCELLED] Alert cancelled by long press; notifying Admin")
-                    threading.Thread(target=self._run_cancel_workflow, daemon=True).start()
+            if s.state in ("ACQUIRING_GPS", "SENDING", "ALERTED"):
+                s.cancel_flag = True
+                s.buzzer_on = False
+                s.status_badge = "CANCELLED"
+                if s.state == "ACQUIRING_GPS" and s.sent_in_current_alert == 0:
+                    s.state = "IDLE"
+                    s.status_badge = "READY"
+                    self.add_log(f"[{tag}] [STATUS:CANCELLED] Cancelled before alert dispatch")
+                elif s.state == "ALERTED":
+                    s.state = "CANCELLED"
+                    self.add_log(f"[{tag}] [STATUS:CANCELLED] Cancelled by long press; notifying Admin")
+                    threading.Thread(
+                        target=self._run_cancel_workflow, args=(s.client_id,), daemon=True
+                    ).start()
                 else:
-                    self.add_log("[STATUS:CANCELLED] Cancel requested during send")
+                    self.add_log(f"[{tag}] [STATUS:CANCELLED] Cancel requested during send")
                 return "CANCELLED"
 
             return "BUSY"
 
-    def _has_fresh_fix_locked(self, now_ts: float) -> bool:
-        if self.last_known_fix is None:
-            return False
-        return (now_ts - self.last_known_fix["ts"]) <= LIVE_FIX_STALE_S
-
-    def _run_alert_workflow(self) -> None:
+    def _run_alert_workflow(self, client_id: str) -> None:
         deadline = time.time() + GPS_TIMEOUT_S
         fresh_fix = False
 
         while time.time() < deadline:
             with self.lock:
-                if self._cancel_flag:
+                s = self._get_or_create_locked(client_id)
+                if s.cancel_flag:
                     return
                 now = time.time()
-                if self._has_fresh_fix_locked(now):
+                if s.has_fresh_fix(now):
                     fresh_fix = True
-                    fix = self.last_known_fix
+                    fix = s.last_known_fix
+                    tag = f"{s.user_profile['student_id']} / {s.user_profile['student_name']}"
                     self.add_log(
-                        f"[STATUS:GPS_FIX_ACQUIRED] Live fix locked ({fix['lat']:.6f}, {fix['lon']:.6f}) via {fix['source']}"
+                        f"[{tag}] [STATUS:GPS_FIX_ACQUIRED] Live fix ({fix['lat']:.6f}, {fix['lon']:.6f}) via {fix['source']}"
                     )
                     break
             notify_ws_clients()
             time.sleep(0.3)
 
         with self.lock:
-            if self._cancel_flag:
+            s = self._get_or_create_locked(client_id)
+            if s.cancel_flag:
                 return
             now = time.time()
+            tag = f"{s.user_profile['student_id']} / {s.user_profile['student_name']}"
             if not fresh_fix:
-                self.add_log("[GPS] 30 s timeout reached without a fresh live GPS fix")
-            fix_snapshot = dict(self.last_known_fix) if self.last_known_fix else None
+                self.add_log(f"[{tag}] [GPS] 30 s timeout reached without a fresh live GPS fix")
+            fix_snapshot = dict(s.last_known_fix) if s.last_known_fix else None
             sms_body = build_emergency_sms(fresh_fix, fix_snapshot, now)
-            self.state = "SENDING"
-            self.status_badge = "SENDING_ALERT"
-            self.add_log("[STATUS:SENDING_ALERT] Dispatching alert & live location to Admin...")
+            s.state = "SENDING"
+            s.status_badge = "SENDING_ALERT"
+            self.add_log(f"[{tag}] [STATUS:SENDING_ALERT] Dispatching alert & location to Admin...")
 
         notify_ws_clients()
         time.sleep(0.3)
 
         with self.lock:
-            if self._cancel_flag:
-                if self._sent_in_current_alert > 0:
-                    self.state = "CANCELLED"
-                    threading.Thread(target=self._run_cancel_workflow, daemon=True).start()
+            s = self._get_or_create_locked(client_id)
+            tag = f"{s.user_profile['student_id']} / {s.user_profile['student_name']}"
+            if s.cancel_flag:
+                if s.sent_in_current_alert > 0:
+                    s.state = "CANCELLED"
+                    threading.Thread(
+                        target=self._run_cancel_workflow, args=(s.client_id,), daemon=True
+                    ).start()
                 else:
-                    self.state = "IDLE"
-                    self.status_badge = "READY"
+                    s.state = "IDLE"
+                    s.status_badge = "READY"
                 notify_ws_clients()
                 return
 
-            self._sent_in_current_alert = 1
-            src = fix_snapshot["source"] if fix_snapshot else "Dashboard (No GPS)"
-            self.push_admin_alert("EMERGENCY", sms_body, fix_snapshot if fresh_fix else None, source=src)
-            self.state = "ALERTED"
-            self.state_entered_ts = time.time()
-            self.status_badge = "ALERT_SENT"
-            self.add_log("[STATUS:ALERT_SENT] Alert delivered to Admin console")
+            s.sent_in_current_alert = 1
+            src = fix_snapshot["source"] if fix_snapshot else "Device (No GPS)"
+            self.push_admin_alert_locked(
+                s, "EMERGENCY", sms_body, fix_snapshot if fresh_fix else None, source=src
+            )
+            s.state = "ALERTED"
+            s.state_entered_ts = time.time()
+            s.status_badge = "ALERT_SENT"
+            self.add_log(f"[{tag}] [STATUS:ALERT_SENT] Alert delivered to Admin console")
 
         notify_ws_clients()
 
         while True:
             with self.lock:
-                if self.state != "ALERTED" or self._cancel_flag:
+                s = self._get_or_create_locked(client_id)
+                if s.state != "ALERTED" or s.cancel_flag:
                     return
-                if (time.time() - self.state_entered_ts) >= BUZZER_TIMEOUT_S:
-                    self.buzzer_on = False
-                    self.state = "IDLE"
-                    self.status_badge = "READY"
-                    self.add_log("[ALERT] 60 s buzzer timeout elapsed -> IDLE")
+                if (time.time() - s.state_entered_ts) >= BUZZER_TIMEOUT_S:
+                    s.buzzer_on = False
+                    s.state = "IDLE"
+                    s.status_badge = "READY"
+                    tag = f"{s.user_profile['student_id']} / {s.user_profile['student_name']}"
+                    self.add_log(f"[{tag}] [ALERT] 60 s buzzer timeout elapsed -> IDLE")
                     notify_ws_clients()
                     return
             time.sleep(0.3)
 
-    def _run_cancel_workflow(self) -> None:
+    def _run_cancel_workflow(self, client_id: str) -> None:
         time.sleep(0.25)
         with self.lock:
+            s = self._get_or_create_locked(client_id)
             cancel_msg = build_cancelled_sms()
             for item in self.admin_alerts:
-                if item["status"] == "ACTIVE":
+                if item.get("client_id") == s.client_id and item["status"] == "ACTIVE":
                     item["status"] = "CANCELLED"
-            fix_snapshot = dict(self.last_known_fix) if self.last_known_fix else None
-            self.push_admin_alert("CANCELLED", cancel_msg, fix_snapshot, source="Dashboard")
-            self.state = "IDLE"
-            self.status_badge = "READY"
-            self.add_log("[STATUS:READY] Cancellation notice delivered to Admin -> IDLE")
+            fix_snapshot = dict(s.last_known_fix) if s.last_known_fix else None
+            self.push_admin_alert_locked(s, "CANCELLED", cancel_msg, fix_snapshot, source="Device")
+            s.state = "IDLE"
+            s.status_badge = "READY"
+            tag = f"{s.user_profile['student_id']} / {s.user_profile['student_name']}"
+            self.add_log(f"[{tag}] [STATUS:READY] Cancellation notice delivered to Admin -> IDLE")
         notify_ws_clients()
 
     def acknowledge_alert(self, alert_id: int) -> bool:
@@ -430,7 +579,10 @@ class DeviceState:
                     item["acknowledged"] = True
                     if item["status"] == "ACTIVE":
                         item["status"] = "ACKNOWLEDGED"
-                    self.add_log(f"[ADMIN] Alert #{alert_id} acknowledged")
+                    self.add_log(
+                        f"[ADMIN] Alert #{alert_id} ({item.get('student_id', '')}) acknowledged"
+                    )
+                    self._save_persisted_locked()
                     return True
         return False
 
@@ -440,65 +592,56 @@ class DeviceState:
                 a for a in self.admin_alerts if a["status"] == "ACTIVE" and not a["acknowledged"]
             ]
             self.add_log("[ADMIN] Cleared resolved/acknowledged alerts")
+            self._save_persisted_locked()
 
     def clear_logs(self) -> None:
         with self.lock:
             self.logs.clear()
 
-    def snapshot(self, include_admin_alerts: bool = False, admin_remaining_s: int = 0) -> Dict[str, Any]:
+    def snapshot(
+        self,
+        client_id: str,
+        include_admin_alerts: bool = False,
+        admin_remaining_s: int = 0,
+    ) -> Dict[str, Any]:
         with self.lock:
             now = time.time()
-            remaining_buzzer = 0
-            remaining_gps = 0
-            if self.state == "ALERTED":
-                remaining_buzzer = max(0, int(BUZZER_TIMEOUT_S - (now - self.state_entered_ts)))
-            elif self.state == "ACQUIRING_GPS":
-                remaining_gps = max(0, int(GPS_TIMEOUT_S - (now - self.state_entered_ts)))
+            s = self._get_or_create_locked(client_id)
+            dev_dict = s.to_public_device_dict(now)
 
             unacked_count = sum(
                 1 for a in self.admin_alerts if a["type"] == "EMERGENCY" and not a["acknowledged"]
             )
 
-            fix = dict(self.last_known_fix) if self.last_known_fix else None
-            fix_age = int(now - fix["ts"]) if fix else None
-            fix_fresh = (fix_age is not None and fix_age <= LIVE_FIX_STALE_S)
+            students_roster = []
+            if include_admin_alerts:
+                ordered = sorted(
+                    self.students.values(),
+                    key=lambda st: (st.state == "IDLE", -st.last_seen_ts),
+                )
+                for st in ordered:
+                    d = st.to_public_device_dict(now)
+                    d["last_seen_age_s"] = max(0, int(now - st.last_seen_ts))
+                    students_roster.append(d)
 
-            lan_ip = get_lan_ip()
-            phone_url = f"https://{lan_ip}:3443/mobile" if lan_ip else None
-            phone_fix = self.source_fixes.get("PHONE_MOBILE")
-
-            return {
-                "state": self.state,
-                "status_badge": self.status_badge,
-                "buzzer_on": self.buzzer_on,
-                "remaining_buzzer_s": remaining_buzzer,
-                "remaining_gps_s": remaining_gps,
-                "user_profile": dict(self.user_profile),
-                "gps": {
-                    "preferred_source": self.preferred_source,
-                    "has_fix": fix is not None,
-                    "is_fresh": fix_fresh,
-                    "last_known": fix,
-                    "last_fix_age_s": fix_age,
-                    "phone_url": phone_url,
-                    "phone_connected": phone_fix is not None and (now - phone_fix["ts"]) <= 30.0,
-                    "phone_fix": dict(phone_fix) if phone_fix else None,
-                },
-                "admin": {
-                    "alerts": list(self.admin_alerts) if include_admin_alerts else [],
-                    "unread_count": unacked_count,
-                    "locked": not include_admin_alerts,
-                    "session_remaining_s": admin_remaining_s if include_admin_alerts else 0,
-                },
-                "logs": self.logs[-80:],
+            dev_dict["admin"] = {
+                "alerts": list(self.admin_alerts) if include_admin_alerts else [],
+                "students": students_roster,
+                "student_count": len(self.students),
+                "unread_count": unacked_count,
+                "locked": not include_admin_alerts,
+                "session_remaining_s": admin_remaining_s if include_admin_alerts else 0,
             }
+            dev_dict["logs"] = self.logs[-100:] if include_admin_alerts else []
+            return dev_dict
 
 
 class SerialBridge:
-    def __init__(self, device_state: DeviceState) -> None:
-        self.device_state = device_state
+    def __init__(self, hub: SchoolHub) -> None:
+        self.hub = hub
         self.lock = threading.Lock()
         self.port_name: Optional[str] = None
+        self.target_client_id: str = "esp32-usb"
         self.ser: Any = None
         self.running = False
         self.logs: List[Dict[str, str]] = []
@@ -512,7 +655,7 @@ class SerialBridge:
             for p in serial.tools.list_ports.comports()
         ]
 
-    def connect(self, port: str, baud: int = 115200) -> None:
+    def connect(self, port: str, baud: int = 115200, client_id: Optional[str] = None) -> None:
         if not HAS_PYSERIAL:
             raise HTTPException(status_code=500, detail="pyserial is not installed")
         self.disconnect()
@@ -520,13 +663,18 @@ class SerialBridge:
             ser = serial.Serial(port, baudrate=baud, timeout=0.2)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Cannot open {port}: {exc}") from exc
+        cid = sanitize_client_id(client_id) if client_id else sanitize_client_id(f"esp32-{port}")
         with self.lock:
             self.ser = ser
             self.port_name = port
+            self.target_client_id = cid
             self.running = True
             self.last_status = "CONNECTED"
-            self.logs.append({"time": time.strftime("%H:%M:%S"), "text": f"[SERIAL] Connected to {port} @ {baud}"})
-        self.device_state.add_log(f"[SERIAL] Connected to physical ESP32 on {port}")
+            self.logs.append(
+                {"time": time.strftime("%H:%M:%S"), "text": f"[SERIAL] Connected to {port} @ {baud}"}
+            )
+        self.hub.ensure_student(cid)
+        self.hub.add_log(f"[SERIAL] Connected physical ESP32 ({port}) for {cid}")
         threading.Thread(target=self._reader_loop, daemon=True).start()
         notify_ws_clients()
 
@@ -552,18 +700,23 @@ class SerialBridge:
         notify_ws_clients()
 
     def _reader_loop(self) -> None:
-        gps_re = re.compile(r"\[GPS\]\s+FIX\s+lat=([-+]?\d+(?:\.\d+)?)\s+lon=([-+]?\d+(?:\.\d+)?)(?:\s+sats=(\d+))?")
+        gps_re = re.compile(
+            r"\[GPS\]\s+FIX\s+lat=([-+]?\d+(?:\.\d+)?)\s+lon=([-+]?\d+(?:\.\d+)?)(?:\s+sats=(\d+))?"
+        )
         while True:
             with self.lock:
                 if not self.running or self.ser is None:
                     return
                 ser = self.ser
                 port_label = self.port_name or "USB"
+                cid = self.target_client_id
             try:
                 raw = ser.readline()
             except Exception as exc:
                 with self.lock:
-                    self.logs.append({"time": time.strftime("%H:%M:%S"), "text": f"[SERIAL ERROR] {exc}"})
+                    self.logs.append(
+                        {"time": time.strftime("%H:%M:%S"), "text": f"[SERIAL ERROR] {exc}"}
+                    )
                     self.running = False
                     self.last_status = "DISCONNECTED"
                 notify_ws_clients()
@@ -579,14 +732,15 @@ class SerialBridge:
                         if m:
                             self.last_status = m.group(1)
 
-                    self.device_state.add_log(f"[{port_label}] {text}")
+                    self.hub.add_log(f"[{port_label}] {text}")
 
                     gm = gps_re.search(text)
                     if gm:
                         lat = float(gm.group(1))
                         lon = float(gm.group(2))
                         sats = int(gm.group(3)) if gm.group(3) else None
-                        self.device_state.update_live_fix(
+                        self.hub.update_live_fix(
+                            cid,
                             lat,
                             lon,
                             source=f"ESP32 NEO-6M ({port_label})",
@@ -595,16 +749,26 @@ class SerialBridge:
                         )
 
                     if "[STATUS:ALERT_SENT]" in text:
-                        with self.device_state.lock:
-                            lk = dict(self.device_state.last_known_fix) if self.device_state.last_known_fix else None
-                            fresh = self.device_state._has_fresh_fix_locked(time.time())
+                        with self.hub.lock:
+                            s = self.hub._get_or_create_locked(cid)
+                            lk = dict(s.last_known_fix) if s.last_known_fix else None
+                            fresh = s.has_fresh_fix(time.time())
                             msg = build_emergency_sms(fresh, lk, time.time())
-                            self.device_state.push_admin_alert("EMERGENCY", msg, lk, source=f"ESP32 ({port_label})")
+                            self.hub.push_admin_alert_locked(
+                                s, "EMERGENCY", msg, lk, source=f"ESP32 ({port_label})"
+                            )
 
                     if "[STATUS:CANCELLED]" in text:
-                        with self.device_state.lock:
-                            lk = dict(self.device_state.last_known_fix) if self.device_state.last_known_fix else None
-                            self.device_state.push_admin_alert("CANCELLED", build_cancelled_sms(), lk, source=f"ESP32 ({port_label})")
+                        with self.hub.lock:
+                            s = self.hub._get_or_create_locked(cid)
+                            lk = dict(s.last_known_fix) if s.last_known_fix else None
+                            self.hub.push_admin_alert_locked(
+                                s,
+                                "CANCELLED",
+                                build_cancelled_sms(),
+                                lk,
+                                source=f"ESP32 ({port_label})",
+                            )
 
                     notify_ws_clients()
 
@@ -619,39 +783,33 @@ class SerialBridge:
             }
 
 
-device_state = DeviceState()
-serial_bridge = SerialBridge(device_state)
+hub = SchoolHub()
+serial_bridge = SerialBridge(hub)
 
 
-def full_payload(include_admin_alerts: bool = False, admin_remaining_s: int = 0) -> Dict[str, Any]:
+def payload_for_request(
+    client_id: Optional[str] = None, token: Optional[str] = None
+) -> Dict[str, Any]:
+    rem = admin_token_remaining_s(token)
     return {
-        "device": device_state.snapshot(
-            include_admin_alerts=include_admin_alerts,
-            admin_remaining_s=admin_remaining_s,
+        "device": hub.snapshot(
+            client_id=sanitize_client_id(client_id),
+            include_admin_alerts=(rem > 0),
+            admin_remaining_s=rem,
         ),
         "serial": serial_bridge.snapshot(),
     }
 
 
-def payload_for_token(token: Optional[str] = None) -> Dict[str, Any]:
-    rem = admin_token_remaining_s(token)
-    return full_payload(include_admin_alerts=(rem > 0), admin_remaining_s=rem)
-
-
 async def _broadcast_async() -> None:
-    public_payload = json.dumps(full_payload(include_admin_alerts=False))
     with _ws_lock:
         clients = list(_ws_clients.items())
     dead: List[WebSocket] = []
-    for ws, tok in clients:
+    for ws, meta in clients:
         try:
-            rem = admin_token_remaining_s(tok)
-            if rem > 0:
-                await ws.send_text(
-                    json.dumps(full_payload(include_admin_alerts=True, admin_remaining_s=rem))
-                )
-            else:
-                await ws.send_text(public_payload)
+            cid = meta.get("client_id") or "default-student"
+            tok = meta.get("token")
+            await ws.send_text(json.dumps(payload_for_request(cid, tok)))
         except Exception:
             dead.append(ws)
     if dead:
@@ -663,6 +821,21 @@ async def _broadcast_async() -> None:
 def notify_ws_clients() -> None:
     if _main_loop is not None and _main_loop.is_running():
         asyncio.run_coroutine_threadsafe(_broadcast_async(), _main_loop)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _main_loop
+    _main_loop = asyncio.get_running_loop()
+    yield
+    _main_loop = None
+
+
+app = FastAPI(
+    title="Student Safety Device Dashboard",
+    version="2.0.0",
+    lifespan=lifespan,
+)
 
 
 class PressRequest(BaseModel):
@@ -711,45 +884,56 @@ def serve_mobile() -> FileResponse:
 
 
 @app.get("/api/state")
-def get_state(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
-    return payload_for_token(x_admin_token)
+def get_state(
+    x_client_id: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    return payload_for_request(x_client_id, x_admin_token)
 
 
 @app.post("/api/admin/login")
-def admin_login(req: AdminLoginRequest) -> Dict[str, Any]:
+def admin_login(
+    req: AdminLoginRequest,
+    x_client_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
     if not hmac.compare_digest(req.password, ADMIN_PASSWORD):
         raise HTTPException(status_code=401, detail="Invalid admin password")
-    token, ttl_s = create_admin_token()
-    res = full_payload(include_admin_alerts=True, admin_remaining_s=ttl_s)
+    token, _ttl = create_admin_token()
+    res = payload_for_request(x_client_id, token)
     res["token"] = token
     return res
 
 
 @app.post("/api/admin/logout")
-def admin_logout(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+def admin_logout(
+    x_client_id: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
     if x_admin_token:
         with _auth_lock:
             _revoked_tokens.add(x_admin_token)
-    return full_payload(include_admin_alerts=False)
+    return payload_for_request(x_client_id, None)
 
 
 @app.get("/api/admin/alerts")
-def get_admin_alerts(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+def get_admin_alerts(
+    x_client_id: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
     require_admin_token(x_admin_token)
-    return payload_for_token(x_admin_token)
+    return payload_for_request(x_client_id, x_admin_token)
 
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
     await ws.accept()
     init_token = ws.query_params.get("token")
+    init_cid = sanitize_client_id(ws.query_params.get("client_id"))
+    hub.ensure_student(init_cid)
     with _ws_lock:
-        _ws_clients[ws] = init_token
+        _ws_clients[ws] = {"client_id": init_cid, "token": init_token}
     try:
-        rem = admin_token_remaining_s(init_token)
-        await ws.send_text(
-            json.dumps(full_payload(include_admin_alerts=(rem > 0), admin_remaining_s=rem))
-        )
+        await ws.send_text(json.dumps(payload_for_request(init_cid, init_token)))
         while True:
             raw = await ws.receive_text()
             try:
@@ -759,19 +943,26 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             if msg.get("type") == "admin_auth":
                 tok = msg.get("token")
                 with _ws_lock:
-                    _ws_clients[ws] = tok
-                rem = admin_token_remaining_s(tok)
-                await ws.send_text(
-                    json.dumps(full_payload(include_admin_alerts=(rem > 0), admin_remaining_s=rem))
-                )
+                    _ws_clients[ws]["token"] = tok
+                    cid = _ws_clients[ws]["client_id"]
+                await ws.send_text(json.dumps(payload_for_request(cid, tok)))
+            elif msg.get("type") == "register_client":
+                new_cid = sanitize_client_id(msg.get("client_id"))
+                hub.ensure_student(new_cid)
+                with _ws_lock:
+                    _ws_clients[ws]["client_id"] = new_cid
+                    tok = _ws_clients[ws]["token"]
+                await ws.send_text(json.dumps(payload_for_request(new_cid, tok)))
             elif msg.get("type") == "live_location":
                 lat = msg.get("lat")
                 lon = msg.get("lon")
                 acc = msg.get("accuracy_m")
                 src = msg.get("source") or "Laptop / Browser GPS"
                 kind = msg.get("source_kind") or "LAPTOP_BROWSER"
+                cid = sanitize_client_id(msg.get("client_id") or init_cid)
                 if lat is not None and lon is not None:
-                    device_state.update_live_fix(
+                    hub.update_live_fix(
+                        cid,
                         float(lat),
                         float(lon),
                         source=str(src),
@@ -788,18 +979,25 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 
 @app.post("/api/location/source")
 async def set_location_source(
-    req: SourceModeRequest, x_admin_token: Optional[str] = Header(default=None)
+    req: SourceModeRequest,
+    x_client_id: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    device_state.set_preferred_source(req.mode)
+    cid = sanitize_client_id(x_client_id)
+    hub.set_preferred_source(cid, req.mode)
     await _broadcast_async()
-    return payload_for_token(x_admin_token)
+    return payload_for_request(cid, x_admin_token)
 
 
 @app.post("/api/location/live")
 async def post_live_location(
-    req: LiveLocationRequest, x_admin_token: Optional[str] = Header(default=None)
+    req: LiveLocationRequest,
+    x_client_id: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    device_state.update_live_fix(
+    cid = sanitize_client_id(x_client_id)
+    hub.update_live_fix(
+        cid,
         req.lat,
         req.lon,
         source=req.source,
@@ -807,14 +1005,16 @@ async def post_live_location(
         accuracy_m=req.accuracy_m,
     )
     await _broadcast_async()
-    return payload_for_token(x_admin_token)
+    return payload_for_request(cid, x_admin_token)
 
 
 @app.post("/api/location/laptop-os")
 async def read_windows_os_location(
+    x_client_id: Optional[str] = Header(default=None),
     x_admin_token: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     """Read real-time location from Windows Location Services (no synthetic fallback)."""
+    cid = sanitize_client_id(x_client_id)
     ps = (
         "Add-Type -AssemblyName System.Device; "
         "$w = New-Object System.Device.Location.GeoCoordinateWatcher; "
@@ -835,7 +1035,8 @@ async def read_windows_os_location(
         lat = float(parts[1])
         lon = float(parts[2])
         acc = None if parts[3] in ("NaN", "") else float(parts[3])
-        device_state.update_live_fix(
+        hub.update_live_fix(
+            cid,
             lat,
             lon,
             source="Laptop OS Location (Windows)",
@@ -843,17 +1044,17 @@ async def read_windows_os_location(
             accuracy_m=acc,
         )
         await _broadcast_async()
-        res = payload_for_token(x_admin_token)
+        res = payload_for_request(cid, x_admin_token)
         res["ok"] = True
         res["detail"] = f"Locked {lat:.6f}, {lon:.6f}"
         return res
 
     status_label = parts[0] if parts and parts[0] else "Unavailable"
-    device_state.add_log(
-        f"[GPS] Laptop Windows Location returned {status_label} (enable Windows Location Services or use Browser/Phone GPS)"
+    hub.add_log(
+        f"[{cid}] Laptop Windows Location returned {status_label} (enable Windows Location Services or use Browser/Phone GPS)"
     )
     await _broadcast_async()
-    res = payload_for_token(x_admin_token)
+    res = payload_for_request(cid, x_admin_token)
     res["ok"] = False
     res["detail"] = f"Windows Location Services status: {status_label}"
     return res
@@ -861,75 +1062,89 @@ async def read_windows_os_location(
 
 @app.post("/api/user/button")
 async def user_button(
-    req: PressRequest, x_admin_token: Optional[str] = Header(default=None)
+    req: PressRequest,
+    x_client_id: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    outcome = device_state.press_button(req.duration_ms)
+    cid = sanitize_client_id(x_client_id)
+    outcome = hub.press_button(cid, req.duration_ms)
     await _broadcast_async()
-    res = payload_for_token(x_admin_token)
+    res = payload_for_request(cid, x_admin_token)
     res["outcome"] = outcome
     return res
 
 
 @app.post("/api/user/profile")
 async def update_user_profile(
-    req: UserProfileRequest, x_admin_token: Optional[str] = Header(default=None)
+    req: UserProfileRequest,
+    x_client_id: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    with device_state.lock:
-        if req.student_name.strip():
-            device_state.user_profile["student_name"] = req.student_name.strip()
-        if req.student_id.strip():
-            device_state.user_profile["student_id"] = req.student_id.strip()
-        device_state.user_profile["note"] = req.note.strip()
-        device_state.add_log(
-            f"[USER] Updated info: {device_state.user_profile['student_name']} ({device_state.user_profile['student_id']})"
-        )
+    cid = sanitize_client_id(x_client_id)
+    hub.update_profile(cid, req.student_name, req.student_id, req.note)
     await _broadcast_async()
-    return payload_for_token(x_admin_token)
+    return payload_for_request(cid, x_admin_token)
 
 
 @app.post("/api/admin/ack/{alert_id}")
 async def admin_ack(
-    alert_id: int, x_admin_token: Optional[str] = Header(default=None)
+    alert_id: int,
+    x_client_id: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     require_admin_token(x_admin_token)
-    if not device_state.acknowledge_alert(alert_id):
+    if not hub.acknowledge_alert(alert_id):
         raise HTTPException(status_code=404, detail="Alert not found")
     await _broadcast_async()
-    return payload_for_token(x_admin_token)
+    return payload_for_request(x_client_id, x_admin_token)
 
 
 @app.post("/api/admin/clear")
-async def admin_clear(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def admin_clear(
+    x_client_id: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
     require_admin_token(x_admin_token)
-    device_state.clear_acknowledged()
+    hub.clear_acknowledged()
     await _broadcast_async()
-    return payload_for_token(x_admin_token)
+    return payload_for_request(x_client_id, x_admin_token)
 
 
 @app.post("/api/logs/clear")
-async def clear_device_logs(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
-    device_state.clear_logs()
+async def clear_device_logs(
+    x_client_id: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    require_admin_token(x_admin_token)
+    hub.clear_logs()
     await _broadcast_async()
-    return payload_for_token(x_admin_token)
+    return payload_for_request(x_client_id, x_admin_token)
 
 
 @app.post("/api/serial/connect")
 def serial_connect(
-    req: SerialConnectRequest, x_admin_token: Optional[str] = Header(default=None)
+    req: SerialConnectRequest,
+    x_client_id: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    serial_bridge.connect(req.port, req.baud)
-    return payload_for_token(x_admin_token)
+    serial_bridge.connect(req.port, req.baud, client_id=x_client_id)
+    return payload_for_request(x_client_id, x_admin_token)
 
 
 @app.post("/api/serial/disconnect")
-def serial_disconnect(x_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+def serial_disconnect(
+    x_client_id: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
     serial_bridge.disconnect()
-    return payload_for_token(x_admin_token)
+    return payload_for_request(x_client_id, x_admin_token)
 
 
 @app.post("/api/serial/send")
 def serial_send(
-    req: CliRequest, x_admin_token: Optional[str] = Header(default=None)
+    req: CliRequest,
+    x_client_id: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     serial_bridge.send_line(req.command)
-    return payload_for_token(x_admin_token)
+    return payload_for_request(x_client_id, x_admin_token)

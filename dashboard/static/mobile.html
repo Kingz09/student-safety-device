@@ -146,13 +146,23 @@
     let watchId = null;
     let holdTimer = null;
     let holdStart = 0;
+    let mobileDirty = false;
+    let clientId = localStorage.getItem('studentClientId');
+    if (!clientId) {
+      clientId = 'stu-' + Math.random().toString(36).slice(2, 8);
+      localStorage.setItem('studentClientId', clientId);
+    }
+
+    ['pName', 'pId', 'pNote'].forEach(id => {
+      document.getElementById(id).addEventListener('input', () => { mobileDirty = true; });
+    });
 
     function connectWs() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${location.host}/ws`);
+      ws = new WebSocket(`${proto}//${location.host}/ws?client_id=${encodeURIComponent(clientId)}`);
       const el = document.getElementById('wsStatus');
       ws.onopen = () => {
-        el.textContent = 'WS: CONNECTED';
+        el.textContent = `WS: CONNECTED (${clientId})`;
         el.className = 'pill live';
       };
       ws.onmessage = (evt) => {
@@ -161,6 +171,11 @@
           if (data.device) {
             document.getElementById('fsmStatus').textContent =
               `State: ${data.device.state} (${data.device.status_badge})`;
+            if (!mobileDirty && data.device.user_profile) {
+              document.getElementById('pName').value = data.device.user_profile.student_name;
+              document.getElementById('pId').value = data.device.user_profile.student_id;
+              document.getElementById('pNote').value = data.device.user_profile.note;
+            }
           }
         } catch (e) {}
       };
@@ -199,6 +214,7 @@
           if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({
               type: 'live_location',
+              client_id: clientId,
               lat,
               lon,
               accuracy_m: acc,
@@ -208,7 +224,7 @@
           } else {
             fetch('/api/location/live', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: { 'Content-Type': 'application/json', 'X-Client-Id': clientId },
               body: JSON.stringify({
                 lat,
                 lon,
@@ -233,7 +249,7 @@
     async function triggerSos(durationMs) {
       await fetch('/api/user/button', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Client-Id': clientId },
         body: JSON.stringify({ duration_ms: durationMs })
       });
     }
@@ -241,13 +257,14 @@
     async function saveInfo() {
       await fetch('/api/user/profile', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Client-Id': clientId },
         body: JSON.stringify({
           student_name: document.getElementById('pName').value,
           student_id: document.getElementById('pId').value,
           note: document.getElementById('pNote').value
         })
       });
+      mobileDirty = false;
     }
 
     const sosBtn = document.getElementById('sosBtn');

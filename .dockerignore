@@ -4,6 +4,7 @@
 __pycache__/
 *.py[cod]
 dashboard/.certs/
+dashboard/data/
 web-dashboard/
 include/
 src/
