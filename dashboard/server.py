@@ -915,6 +915,12 @@ def serve_mobile() -> FileResponse:
     return FileResponse(STATIC_DIR / "mobile.html")
 
 
+@app.get("/favicon.svg")
+@app.get("/favicon.ico")
+def serve_favicon() -> FileResponse:
+    return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
+
+
 @app.get("/api/state")
 def get_state(
     x_client_id: Optional[str] = Header(default=None),
