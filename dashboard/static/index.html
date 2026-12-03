@@ -355,7 +355,7 @@
 <body>
   <header>
     <div class="brand">
-      <h1>Wearable Student Safety Device — Dashboard</h1>
+      <h1>Student Safety Device — Dashboard</h1>
       <p>Real-Time Location &amp; Alert Console · Laptop, Phone (/mobile), or ESP32 USB Serial</p>
     </div>
     <div class="header-actions">
@@ -400,21 +400,26 @@
       <div class="panic-zone">
         <button id="panicBtn" class="panic-btn">HOLD 1.5s<br/>SOS</button>
         <div class="hold-bar-wrap"><div id="holdBar" class="hold-bar"></div></div>
+        <div style="width:100%;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:10px 14px;font-size:0.82rem;color:var(--muted);">
+          <strong style="color:var(--text);display:block;margin-bottom:4px;">How to use the SOS button:</strong>
+          <ol style="margin:0;padding-left:18px;">
+            <li>Connect your real-time location (Device GPS or ESP32 Serial).</li>
+            <li><strong>Press and hold</strong> the red <strong>SOS</strong> button for <strong>1.5 seconds</strong> until the bar fills to send your alert and location to Admin.</li>
+            <li>To cancel an active alert, <strong>press and hold</strong> the button again for <strong>1.5 seconds</strong>.</li>
+          </ol>
+        </div>
       </div>
     </section>
 
     <section class="card col-7">
       <h2>
         <span>User Information &amp; Real-Time Location Source</span>
-        <div class="row">
-          <span id="clientIdBadge" style="font-size:0.74rem;color:var(--muted);"></span>
-          <button class="btn" style="padding:4px 9px;font-size:0.75rem;" onclick="switchStudentDevice()">New Student</button>
-        </div>
+        <span id="clientIdBadge" style="font-size:0.74rem;color:var(--muted);"></span>
       </h2>
       <div class="field-grid">
         <div>
           <label class="field-label" for="inpName">Student / User Name</label>
-          <input type="text" id="inpName" value="Student Wearer" />
+          <input type="text" id="inpName" value="Student" />
         </div>
         <div>
           <label class="field-label" for="inpStudentId">Student ID</label>
@@ -511,6 +516,12 @@
 
     <section class="card col-12">
       <h2><span>Registered / Connected Students</span></h2>
+      <div class="row" style="margin-bottom:12px;">
+        <input type="text" id="inpNewStuName" placeholder="Student Name (e.g. Alice)" style="flex:1;min-width:150px;" />
+        <input type="text" id="inpNewStuId" placeholder="Student ID (e.g. STU-105)" style="width:170px;" />
+        <input type="text" id="inpNewStuNote" placeholder="Note / Class (optional)" style="flex:1;min-width:150px;" />
+        <button class="btn primary" onclick="createStudentAdmin()">New Student</button>
+      </div>
       <div id="adminStudentsList" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px;">
         <div style="color:var(--muted);font-size:0.84rem;">No students connected yet.</div>
       </div>
@@ -532,11 +543,12 @@
     let profileDirty = false;
     let ws = null;
     let geoWatchId = null;
-    let clientId = localStorage.getItem('studentClientId');
+    const urlClientId = new URLSearchParams(location.search).get('client_id');
+    let clientId = urlClientId || localStorage.getItem('studentClientId');
     if (!clientId) {
       clientId = 'stu-' + Math.random().toString(36).slice(2, 8);
-      localStorage.setItem('studentClientId', clientId);
     }
+    localStorage.setItem('studentClientId', clientId);
     let adminToken = localStorage.getItem('adminToken') || '';
     let adminExpiresAtMs = 0;
     let adminRingEnabled = localStorage.getItem('adminRingEnabled') !== 'false';
@@ -680,16 +692,6 @@
       document.getElementById('btnDeviceView').classList.toggle('active', !isAdmin);
       document.getElementById('btnAdminView').classList.toggle('active', isAdmin);
       evaluateAdminNotifications();
-    }
-
-    function switchStudentDevice() {
-      clientId = 'stu-' + Math.random().toString(36).slice(2, 8);
-      localStorage.setItem('studentClientId', clientId);
-      profileDirty = false;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'register_client', client_id: clientId }));
-      }
-      fallbackPoll();
     }
 
     function connectWebSocket() {
@@ -929,6 +931,46 @@
       render(data.device, data.serial);
     }
 
+    async function createStudentAdmin() {
+      const nameEl = document.getElementById('inpNewStuName');
+      const idEl = document.getElementById('inpNewStuId');
+      const noteEl = document.getElementById('inpNewStuNote');
+      const data = await api('/api/admin/students', 'POST', {
+        student_name: nameEl.value,
+        student_id: idEl.value,
+        note: noteEl.value
+      });
+      nameEl.value = '';
+      idEl.value = '';
+      noteEl.value = '';
+      render(data.device, data.serial);
+    }
+
+    async function removeStudentAdmin(targetCid) {
+      const data = await api('/api/admin/students/' + encodeURIComponent(targetCid), 'DELETE');
+      if (data.replacement_client_id) {
+        clientId = data.replacement_client_id;
+        localStorage.setItem('studentClientId', clientId);
+        profileDirty = false;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'register_client', client_id: clientId }));
+        }
+      }
+      render(data.device, data.serial);
+    }
+
+    function copyStudentLink(targetCid, btnEl) {
+      const url = `${location.origin}/?client_id=${encodeURIComponent(targetCid)}`;
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(url);
+      }
+      if (btnEl) {
+        const orig = btnEl.textContent;
+        btnEl.textContent = 'Copied!';
+        setTimeout(() => { btnEl.textContent = orig; }, 1500);
+      }
+    }
+
     async function connectSerial(selectId) {
       const port = document.getElementById(selectId).value;
       if (!port) return;
@@ -1072,6 +1114,10 @@
                 Device: ${esc(st.client_id)}${st.user_profile.note ? ' · ' + esc(st.user_profile.note) : ''}
               </div>
               <div style="font-size:0.8rem;margin-top:6px;">${formatLiveFix(st.gps)}</div>
+              <div class="row" style="margin-top:8px;">
+                <button class="btn" style="padding:4px 9px;font-size:0.75rem;" onclick="copyStudentLink('${esc(st.client_id)}', this)">Copy Link</button>
+                <button class="btn danger" style="padding:4px 9px;font-size:0.75rem;" onclick="removeStudentAdmin('${esc(st.client_id)}')">Remove</button>
+              </div>
             </div>`;
           }).join('');
         }

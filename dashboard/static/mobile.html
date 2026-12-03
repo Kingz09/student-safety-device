@@ -147,11 +147,12 @@
     let holdTimer = null;
     let holdStart = 0;
     let mobileDirty = false;
-    let clientId = localStorage.getItem('studentClientId');
+    const urlClientId = new URLSearchParams(location.search).get('client_id');
+    let clientId = urlClientId || localStorage.getItem('studentClientId');
     if (!clientId) {
       clientId = 'stu-' + Math.random().toString(36).slice(2, 8);
-      localStorage.setItem('studentClientId', clientId);
     }
+    localStorage.setItem('studentClientId', clientId);
 
     ['pName', 'pId', 'pNote'].forEach(id => {
       document.getElementById(id).addEventListener('input', () => { mobileDirty = true; });

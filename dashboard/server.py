@@ -598,6 +598,38 @@ class SchoolHub:
         with self.lock:
             self.logs.clear()
 
+    def create_student(self, student_name: str, student_id: str, note: str = "") -> str:
+        with self.lock:
+            cid = sanitize_client_id(f"stu-{secrets.token_hex(3)}")
+            while cid in self.students:
+                cid = sanitize_client_id(f"stu-{secrets.token_hex(3)}")
+            s = StudentSession(cid)
+            if student_name.strip():
+                s.user_profile["student_name"] = student_name.strip()
+            if student_id.strip():
+                s.user_profile["student_id"] = student_id.strip()
+            s.user_profile["note"] = note.strip()
+            self.students[cid] = s
+            self.add_log(
+                f"[ADMIN] Added student {s.user_profile['student_name']} ({s.user_profile['student_id']}) [{cid}]"
+            )
+            self._save_persisted_locked()
+            return cid
+
+    def remove_student(self, target_client_id: str) -> bool:
+        cid = sanitize_client_id(target_client_id)
+        with self.lock:
+            s = self.students.pop(cid, None)
+            if s is None:
+                return False
+            s.cancel_flag = True
+            s.buzzer_on = False
+            self.add_log(
+                f"[ADMIN] Removed student {s.user_profile['student_name']} ({s.user_profile['student_id']}) [{cid}]"
+            )
+            self._save_persisted_locked()
+            return True
+
     def snapshot(
         self,
         client_id: str,
@@ -1106,6 +1138,40 @@ async def admin_clear(
 ) -> Dict[str, Any]:
     require_admin_token(x_admin_token)
     hub.clear_acknowledged()
+    await _broadcast_async()
+    return payload_for_request(x_client_id, x_admin_token)
+
+
+@app.post("/api/admin/students")
+async def admin_create_student(
+    req: UserProfileRequest,
+    x_client_id: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    require_admin_token(x_admin_token)
+    created_id = hub.create_student(req.student_name, req.student_id, req.note)
+    await _broadcast_async()
+    res = payload_for_request(x_client_id, x_admin_token)
+    res["created_client_id"] = created_id
+    return res
+
+
+@app.delete("/api/admin/students/{target_client_id}")
+async def admin_remove_student(
+    target_client_id: str,
+    x_client_id: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    require_admin_token(x_admin_token)
+    if not hub.remove_student(target_client_id):
+        raise HTTPException(status_code=404, detail="Student not found")
+    if sanitize_client_id(x_client_id) == sanitize_client_id(target_client_id):
+        # Avoid immediately recreating the deleted student when returning the Admin response
+        next_cid = sanitize_client_id(f"stu-{secrets.token_hex(3)}")
+        await _broadcast_async()
+        res = payload_for_request(next_cid, x_admin_token)
+        res["replacement_client_id"] = next_cid
+        return res
     await _broadcast_async()
     return payload_for_request(x_client_id, x_admin_token)
 
