@@ -32,6 +32,16 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 try:
+    import psycopg
+    from psycopg.rows import dict_row
+
+    HAS_PSYCOPG = True
+except ImportError:
+    psycopg = None  # type: ignore[assignment]
+    dict_row = None  # type: ignore[assignment]
+    HAS_PSYCOPG = False
+
+try:
     import serial
     import serial.tools.list_ports
 
@@ -54,6 +64,7 @@ STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = BASE_DIR / "data"
 LEGACY_JSON_FILE = DATA_DIR / "school_state.json"
 DB_PATH = Path(os.environ.get("DATABASE_PATH", str(DATA_DIR / "school_safety.db")))
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 
 VALID_SOURCE_MODES = {"AUTO", "LAPTOP_BROWSER", "PHONE_MOBILE", "ESP32_SERIAL"}
 
@@ -264,27 +275,39 @@ class StudentSession:
         }
 
 
-class SchoolHub:
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.students: Dict[str, StudentSession] = {}
-        self.admin_alerts: List[Dict[str, Any]] = []
-        self.logs: List[Dict[str, str]] = []
-        self._db: Optional[sqlite3.Connection] = None
-        self._init_db()
-        self._load_persisted()
-        if not self.logs:
-            self.add_log(
-                "[SYSTEM] Multi-student safety hub ready (SQLite backed)."
-            )
+class _DbAdapter:
+    """Unified persistence adapter: PostgreSQL when DATABASE_URL is set, else SQLite."""
 
-    def _init_db(self) -> None:
-        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.executescript(
+    def __init__(self) -> None:
+        self.is_postgres = bool(DATABASE_URL)
+        self._conn: Any = None
+        self._connect()
+        self._init_schema()
+
+    def _connect(self) -> None:
+        if self.is_postgres:
+            if not HAS_PSYCOPG:
+                raise RuntimeError(
+                    "DATABASE_URL is set but psycopg is not installed. Run: pip install psycopg[binary]"
+                )
+            self._conn = psycopg.connect(
+                DATABASE_URL, row_factory=dict_row, autocommit=True
+            )
+        else:
+            DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            # Flush writes straight into the main .db file so restarts never lose WAL state
+            conn.execute("PRAGMA journal_mode=DELETE;")
+            conn.execute("PRAGMA synchronous=FULL;")
+            self._conn = conn
+
+    def _sql(self, query: str) -> str:
+        return query.replace("?", "%s") if self.is_postgres else query
+
+    def _init_schema(self) -> None:
+        id_col = "SERIAL PRIMARY KEY" if self.is_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        stmts = [
             """
             CREATE TABLE IF NOT EXISTS students (
                 client_id TEXT PRIMARY KEY,
@@ -293,10 +316,12 @@ class SchoolHub:
                 note TEXT NOT NULL DEFAULT '',
                 preferred_source TEXT NOT NULL DEFAULT 'AUTO',
                 last_known_fix_json TEXT,
-                last_seen_ts REAL NOT NULL
-            );
+                last_seen_ts DOUBLE PRECISION NOT NULL
+            )
+            """,
+            f"""
             CREATE TABLE IF NOT EXISTS admin_alerts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {id_col},
                 client_id TEXT NOT NULL,
                 time TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
@@ -305,28 +330,92 @@ class SchoolHub:
                 student_name TEXT NOT NULL,
                 student_id TEXT NOT NULL,
                 note TEXT NOT NULL DEFAULT '',
-                lat REAL,
-                lon REAL,
-                accuracy_m REAL,
+                lat DOUBLE PRECISION,
+                lon DOUBLE PRECISION,
+                accuracy_m DOUBLE PRECISION,
                 gps_source TEXT,
                 maps_url TEXT,
                 message TEXT NOT NULL,
                 source TEXT NOT NULL,
                 acknowledged INTEGER NOT NULL DEFAULT 0
-            );
+            )
+            """,
+            f"""
             CREATE TABLE IF NOT EXISTS device_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {id_col},
                 time TEXT NOT NULL,
                 text TEXT NOT NULL
-            );
-            """
-        )
-        conn.commit()
-        self._db = conn
+            )
+            """,
+        ]
+        for s in stmts:
+            self._conn.execute(s)
+        if not self.is_postgres:
+            self._conn.commit()
+
+    def fetch_all(self, query: str, params: tuple = ()) -> List[Dict[str, Any]]:
+        q = self._sql(query)
+        try:
+            rows = self._conn.execute(q, params).fetchall()
+        except Exception:
+            if self.is_postgres:
+                self._connect()
+                rows = self._conn.execute(q, params).fetchall()
+            else:
+                raise
+        return [dict(r) for r in rows]
+
+    def execute(self, query: str, params: tuple = ()) -> None:
+        q = self._sql(query)
+        try:
+            self._conn.execute(q, params)
+            if not self.is_postgres:
+                self._conn.commit()
+        except Exception:
+            if self.is_postgres:
+                self._connect()
+                self._conn.execute(q, params)
+            else:
+                raise
+
+    def insert_returning_id(self, query: str, params: tuple = ()) -> int:
+        if self.is_postgres:
+            q = self._sql(query.rstrip().rstrip(";")) + " RETURNING id"
+            try:
+                row = self._conn.execute(q, params).fetchone()
+            except Exception:
+                self._connect()
+                row = self._conn.execute(q, params).fetchone()
+            return int(row["id"])
+        cur = self._conn.execute(query, params)
+        self._conn.commit()
+        return int(cur.lastrowid)
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+
+class SchoolHub:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.students: Dict[str, StudentSession] = {}
+        self.admin_alerts: List[Dict[str, Any]] = []
+        self.logs: List[Dict[str, str]] = []
+        self._db = _DbAdapter()
+        self._load_persisted()
+        if not self.logs:
+            backend_name = "PostgreSQL" if self._db.is_postgres else "SQLite"
+            self.add_log(
+                f"[SYSTEM] Multi-student safety hub ready ({backend_name} backed)."
+            )
 
     def _load_persisted(self) -> None:
-        assert self._db is not None
-        stu_rows = self._db.execute("SELECT * FROM students").fetchall()
+        stu_rows = self._db.fetch_all("SELECT * FROM students")
         for r in stu_rows:
             last_fix = json.loads(r["last_known_fix_json"]) if r["last_known_fix_json"] else None
             s = StudentSession.from_persisted(
@@ -344,38 +433,19 @@ class SchoolHub:
             )
             self.students[s.client_id] = s
 
-        alert_rows = self._db.execute(
+        alert_rows = self._db.fetch_all(
             "SELECT * FROM admin_alerts ORDER BY id DESC LIMIT 100"
-        ).fetchall()
+        )
         for r in alert_rows:
-            self.admin_alerts.append(
-                {
-                    "id": r["id"],
-                    "client_id": r["client_id"],
-                    "time": r["time"],
-                    "timestamp": r["timestamp"],
-                    "type": r["type"],
-                    "status": r["status"],
-                    "student_name": r["student_name"],
-                    "student_id": r["student_id"],
-                    "note": r["note"],
-                    "lat": r["lat"],
-                    "lon": r["lon"],
-                    "accuracy_m": r["accuracy_m"],
-                    "gps_source": r["gps_source"],
-                    "maps_url": r["maps_url"],
-                    "message": r["message"],
-                    "source": r["source"],
-                    "acknowledged": bool(r["acknowledged"]),
-                }
-            )
+            r["acknowledged"] = bool(r["acknowledged"])
+            self.admin_alerts.append(r)
 
-        log_rows = self._db.execute(
+        log_rows = self._db.fetch_all(
             "SELECT time, text FROM device_logs ORDER BY id DESC LIMIT 300"
-        ).fetchall()
+        )
         self.logs = [{"time": r["time"], "text": r["text"]} for r in reversed(log_rows)]
 
-        # One-time migration from legacy JSON state if SQLite is empty
+        # One-time migration from legacy JSON state if DB is empty
         if not self.students and not self.admin_alerts and LEGACY_JSON_FILE.exists():
             try:
                 raw = json.loads(LEGACY_JSON_FILE.read_text(encoding="utf-8"))
@@ -385,17 +455,14 @@ class SchoolHub:
                     self._db_upsert_student_locked(s)
                 for a in reversed(raw.get("admin_alerts", [])[:100]):
                     self._db_insert_alert_locked(a, preserve_list=False)
-                self._db.commit()
                 self.admin_alerts.clear()
-                for r in self._db.execute("SELECT * FROM admin_alerts ORDER BY id DESC LIMIT 100"):
-                    self.admin_alerts.append(dict(r))
-                    self.admin_alerts[-1]["acknowledged"] = bool(r["acknowledged"])
+                for r in self._db.fetch_all("SELECT * FROM admin_alerts ORDER BY id DESC LIMIT 100"):
+                    r["acknowledged"] = bool(r["acknowledged"])
+                    self.admin_alerts.append(r)
             except Exception:
                 pass
 
     def _db_upsert_student_locked(self, s: StudentSession) -> None:
-        if not self._db:
-            return
         fix_json = json.dumps(s.last_known_fix) if s.last_known_fix else None
         self._db.execute(
             """
@@ -421,19 +488,14 @@ class SchoolHub:
                 s.last_seen_ts,
             ),
         )
-        self._db.commit()
 
     def _db_delete_student_locked(self, cid: str) -> None:
-        if not self._db:
-            return
         self._db.execute("DELETE FROM students WHERE client_id = ?", (cid,))
-        self._db.commit()
 
     def _db_insert_alert_locked(
         self, entry: Dict[str, Any], preserve_list: bool = True
     ) -> int:
-        assert self._db is not None
-        cur = self._db.execute(
+        new_id = self._db.insert_returning_id(
             """
             INSERT INTO admin_alerts (
                 client_id, time, timestamp, type, status,
@@ -460,20 +522,12 @@ class SchoolHub:
                 1 if entry.get("acknowledged") else 0,
             ),
         )
-        self._db.commit()
-        new_id = int(cur.lastrowid)
         if preserve_list:
             entry["id"] = new_id
             self.admin_alerts.insert(0, entry)
             if len(self.admin_alerts) > 100:
                 self.admin_alerts = self.admin_alerts[:100]
         return new_id
-
-    def _save_persisted_locked(self) -> None:
-        # Kept as compatibility hook; individual mutations persist directly to SQLite.
-        if self._db:
-            for s in self.students.values():
-                self._db_upsert_student_locked(s)
 
     def _get_or_create_locked(self, client_id: str) -> StudentSession:
         cid = sanitize_client_id(client_id)
@@ -501,14 +555,12 @@ class SchoolHub:
         self.logs.append({"time": ts, "text": text})
         if len(self.logs) > 300:
             self.logs = self.logs[-300:]
-        if self._db:
-            self._db.execute(
-                "INSERT INTO device_logs (time, text) VALUES (?, ?)", (ts, text)
-            )
-            self._db.execute(
-                "DELETE FROM device_logs WHERE id NOT IN (SELECT id FROM device_logs ORDER BY id DESC LIMIT 300)"
-            )
-            self._db.commit()
+        self._db.execute(
+            "INSERT INTO device_logs (time, text) VALUES (?, ?)", (ts, text)
+        )
+        self._db.execute(
+            "DELETE FROM device_logs WHERE id NOT IN (SELECT id FROM device_logs ORDER BY id DESC LIMIT 300)"
+        )
 
     def set_preferred_source(self, client_id: str, mode: str) -> None:
         if mode not in VALID_SOURCE_MODES:
@@ -744,12 +796,10 @@ class SchoolHub:
             for item in self.admin_alerts:
                 if item.get("client_id") == s.client_id and item["status"] == "ACTIVE":
                     item["status"] = "CANCELLED"
-            if self._db:
-                self._db.execute(
-                    "UPDATE admin_alerts SET status = 'CANCELLED' WHERE client_id = ? AND status = 'ACTIVE'",
-                    (s.client_id,),
-                )
-                self._db.commit()
+            self._db.execute(
+                "UPDATE admin_alerts SET status = 'CANCELLED' WHERE client_id = ? AND status = 'ACTIVE'",
+                (s.client_id,),
+            )
             fix_snapshot = dict(s.last_known_fix) if s.last_known_fix else None
             self.push_admin_alert_locked(s, "CANCELLED", cancel_msg, fix_snapshot, source="Device")
             s.state = "IDLE"
@@ -765,12 +815,10 @@ class SchoolHub:
                     item["acknowledged"] = True
                     if item["status"] == "ACTIVE":
                         item["status"] = "ACKNOWLEDGED"
-                    if self._db:
-                        self._db.execute(
-                            "UPDATE admin_alerts SET acknowledged = 1, status = ? WHERE id = ?",
-                            (item["status"], alert_id),
-                        )
-                        self._db.commit()
+                    self._db.execute(
+                        "UPDATE admin_alerts SET acknowledged = 1, status = ? WHERE id = ?",
+                        (item["status"], alert_id),
+                    )
                     self.add_log(
                         f"[ADMIN] Alert #{alert_id} ({item.get('student_id', '')}) acknowledged"
                     )
@@ -782,19 +830,15 @@ class SchoolHub:
             self.admin_alerts = [
                 a for a in self.admin_alerts if a["status"] == "ACTIVE" and not a["acknowledged"]
             ]
-            if self._db:
-                self._db.execute(
-                    "DELETE FROM admin_alerts WHERE NOT (status = 'ACTIVE' AND acknowledged = 0)"
-                )
-                self._db.commit()
+            self._db.execute(
+                "DELETE FROM admin_alerts WHERE NOT (status = 'ACTIVE' AND acknowledged = 0)"
+            )
             self.add_log("[ADMIN] Cleared resolved/acknowledged alerts")
 
     def clear_logs(self) -> None:
         with self.lock:
             self.logs.clear()
-            if self._db:
-                self._db.execute("DELETE FROM device_logs")
-                self._db.commit()
+            self._db.execute("DELETE FROM device_logs")
 
     def create_student(self, student_name: str, student_id: str, note: str = "") -> str:
         with self.lock:
@@ -1117,6 +1161,18 @@ def serve_mobile() -> FileResponse:
 @app.get("/favicon.ico")
 def serve_favicon() -> FileResponse:
     return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
+
+
+@app.get("/api/health")
+def get_health() -> Dict[str, Any]:
+    with hub.lock:
+        return {
+            "status": "ok",
+            "storage": "postgres" if hub._db.is_postgres else "sqlite",
+            "db_path": None if hub._db.is_postgres else str(DB_PATH),
+            "students_count": len(hub.students),
+            "alerts_count": len(hub.admin_alerts),
+        }
 
 
 @app.get("/api/state")
