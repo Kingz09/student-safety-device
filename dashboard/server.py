@@ -19,6 +19,7 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import subprocess
 import threading
 import time
@@ -51,7 +52,8 @@ ADMIN_TOKEN_SECRET = (
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = BASE_DIR / "data"
-STATE_FILE = DATA_DIR / "school_state.json"
+LEGACY_JSON_FILE = DATA_DIR / "school_state.json"
+DB_PATH = Path(os.environ.get("DATABASE_PATH", str(DATA_DIR / "school_safety.db")))
 
 VALID_SOURCE_MODES = {"AUTO", "LAPTOP_BROWSER", "PHONE_MOBILE", "ESP32_SERIAL"}
 
@@ -267,47 +269,221 @@ class SchoolHub:
         self.lock = threading.Lock()
         self.students: Dict[str, StudentSession] = {}
         self.admin_alerts: List[Dict[str, Any]] = []
-        self._next_alert_id = 1
         self.logs: List[Dict[str, str]] = []
+        self._db: Optional[sqlite3.Connection] = None
+        self._init_db()
         self._load_persisted()
         if not self.logs:
             self.add_log(
-                "[SYSTEM] Multi-student safety hub ready. Students can connect from any phone, laptop, or ESP32."
+                "[SYSTEM] Multi-student safety hub ready (SQLite backed)."
             )
 
+    def _init_db(self) -> None:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS students (
+                client_id TEXT PRIMARY KEY,
+                student_name TEXT NOT NULL,
+                student_id TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                preferred_source TEXT NOT NULL DEFAULT 'AUTO',
+                last_known_fix_json TEXT,
+                last_seen_ts REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS admin_alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_id TEXT NOT NULL,
+                time TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                student_name TEXT NOT NULL,
+                student_id TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                lat REAL,
+                lon REAL,
+                accuracy_m REAL,
+                gps_source TEXT,
+                maps_url TEXT,
+                message TEXT NOT NULL,
+                source TEXT NOT NULL,
+                acknowledged INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS device_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                time TEXT NOT NULL,
+                text TEXT NOT NULL
+            );
+            """
+        )
+        conn.commit()
+        self._db = conn
+
     def _load_persisted(self) -> None:
-        if not STATE_FILE.exists():
+        assert self._db is not None
+        stu_rows = self._db.execute("SELECT * FROM students").fetchall()
+        for r in stu_rows:
+            last_fix = json.loads(r["last_known_fix_json"]) if r["last_known_fix_json"] else None
+            s = StudentSession.from_persisted(
+                {
+                    "client_id": r["client_id"],
+                    "user_profile": {
+                        "student_name": r["student_name"],
+                        "student_id": r["student_id"],
+                        "note": r["note"],
+                    },
+                    "preferred_source": r["preferred_source"],
+                    "last_known_fix": last_fix,
+                    "last_seen_ts": r["last_seen_ts"],
+                }
+            )
+            self.students[s.client_id] = s
+
+        alert_rows = self._db.execute(
+            "SELECT * FROM admin_alerts ORDER BY id DESC LIMIT 100"
+        ).fetchall()
+        for r in alert_rows:
+            self.admin_alerts.append(
+                {
+                    "id": r["id"],
+                    "client_id": r["client_id"],
+                    "time": r["time"],
+                    "timestamp": r["timestamp"],
+                    "type": r["type"],
+                    "status": r["status"],
+                    "student_name": r["student_name"],
+                    "student_id": r["student_id"],
+                    "note": r["note"],
+                    "lat": r["lat"],
+                    "lon": r["lon"],
+                    "accuracy_m": r["accuracy_m"],
+                    "gps_source": r["gps_source"],
+                    "maps_url": r["maps_url"],
+                    "message": r["message"],
+                    "source": r["source"],
+                    "acknowledged": bool(r["acknowledged"]),
+                }
+            )
+
+        log_rows = self._db.execute(
+            "SELECT time, text FROM device_logs ORDER BY id DESC LIMIT 300"
+        ).fetchall()
+        self.logs = [{"time": r["time"], "text": r["text"]} for r in reversed(log_rows)]
+
+        # One-time migration from legacy JSON state if SQLite is empty
+        if not self.students and not self.admin_alerts and LEGACY_JSON_FILE.exists():
+            try:
+                raw = json.loads(LEGACY_JSON_FILE.read_text(encoding="utf-8"))
+                for item in raw.get("students", []):
+                    s = StudentSession.from_persisted(item)
+                    self.students[s.client_id] = s
+                    self._db_upsert_student_locked(s)
+                for a in reversed(raw.get("admin_alerts", [])[:100]):
+                    self._db_insert_alert_locked(a, preserve_list=False)
+                self._db.commit()
+                self.admin_alerts.clear()
+                for r in self._db.execute("SELECT * FROM admin_alerts ORDER BY id DESC LIMIT 100"):
+                    self.admin_alerts.append(dict(r))
+                    self.admin_alerts[-1]["acknowledged"] = bool(r["acknowledged"])
+            except Exception:
+                pass
+
+    def _db_upsert_student_locked(self, s: StudentSession) -> None:
+        if not self._db:
             return
-        try:
-            raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            for item in raw.get("students", []):
-                s = StudentSession.from_persisted(item)
-                self.students[s.client_id] = s
-            alerts = raw.get("admin_alerts", [])
-            if isinstance(alerts, list):
-                self.admin_alerts = alerts[:100]
-                max_id = max((int(a.get("id", 0)) for a in self.admin_alerts), default=0)
-                self._next_alert_id = max_id + 1
-        except Exception:
-            pass
+        fix_json = json.dumps(s.last_known_fix) if s.last_known_fix else None
+        self._db.execute(
+            """
+            INSERT INTO students (
+                client_id, student_name, student_id, note,
+                preferred_source, last_known_fix_json, last_seen_ts
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(client_id) DO UPDATE SET
+                student_name=excluded.student_name,
+                student_id=excluded.student_id,
+                note=excluded.note,
+                preferred_source=excluded.preferred_source,
+                last_known_fix_json=excluded.last_known_fix_json,
+                last_seen_ts=excluded.last_seen_ts
+            """,
+            (
+                s.client_id,
+                s.user_profile["student_name"],
+                s.user_profile["student_id"],
+                s.user_profile["note"],
+                s.preferred_source,
+                fix_json,
+                s.last_seen_ts,
+            ),
+        )
+        self._db.commit()
+
+    def _db_delete_student_locked(self, cid: str) -> None:
+        if not self._db:
+            return
+        self._db.execute("DELETE FROM students WHERE client_id = ?", (cid,))
+        self._db.commit()
+
+    def _db_insert_alert_locked(
+        self, entry: Dict[str, Any], preserve_list: bool = True
+    ) -> int:
+        assert self._db is not None
+        cur = self._db.execute(
+            """
+            INSERT INTO admin_alerts (
+                client_id, time, timestamp, type, status,
+                student_name, student_id, note, lat, lon,
+                accuracy_m, gps_source, maps_url, message, source, acknowledged
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                entry["client_id"],
+                entry["time"],
+                entry["timestamp"],
+                entry["type"],
+                entry["status"],
+                entry["student_name"],
+                entry["student_id"],
+                entry.get("note", ""),
+                entry.get("lat"),
+                entry.get("lon"),
+                entry.get("accuracy_m"),
+                entry.get("gps_source"),
+                entry.get("maps_url"),
+                entry["message"],
+                entry["source"],
+                1 if entry.get("acknowledged") else 0,
+            ),
+        )
+        self._db.commit()
+        new_id = int(cur.lastrowid)
+        if preserve_list:
+            entry["id"] = new_id
+            self.admin_alerts.insert(0, entry)
+            if len(self.admin_alerts) > 100:
+                self.admin_alerts = self.admin_alerts[:100]
+        return new_id
 
     def _save_persisted_locked(self) -> None:
-        try:
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "students": [s.to_persisted() for s in self.students.values()],
-                "admin_alerts": self.admin_alerts[:100],
-            }
-            STATE_FILE.write_text(json.dumps(payload), encoding="utf-8")
-        except Exception:
-            pass
+        # Kept as compatibility hook; individual mutations persist directly to SQLite.
+        if self._db:
+            for s in self.students.values():
+                self._db_upsert_student_locked(s)
 
     def _get_or_create_locked(self, client_id: str) -> StudentSession:
         cid = sanitize_client_id(client_id)
-        if cid not in self.students:
+        is_new = cid not in self.students
+        if is_new:
             self.students[cid] = StudentSession(cid)
         s = self.students[cid]
         s.last_seen_ts = time.time()
+        if is_new:
+            self._db_upsert_student_locked(s)
         return s
 
     def ensure_student(self, client_id: str) -> None:
@@ -318,13 +494,21 @@ class SchoolHub:
                 self.add_log(
                     f"[{s.user_profile['student_id']}] Device connected ({s.client_id})"
                 )
-                self._save_persisted_locked()
+            self._db_upsert_student_locked(s)
 
     def add_log(self, text: str) -> None:
         ts = time.strftime("%H:%M:%S")
         self.logs.append({"time": ts, "text": text})
         if len(self.logs) > 300:
             self.logs = self.logs[-300:]
+        if self._db:
+            self._db.execute(
+                "INSERT INTO device_logs (time, text) VALUES (?, ?)", (ts, text)
+            )
+            self._db.execute(
+                "DELETE FROM device_logs WHERE id NOT IN (SELECT id FROM device_logs ORDER BY id DESC LIMIT 300)"
+            )
+            self._db.commit()
 
     def set_preferred_source(self, client_id: str, mode: str) -> None:
         if mode not in VALID_SOURCE_MODES:
@@ -341,7 +525,7 @@ class SchoolHub:
             else:
                 s.last_known_fix = dict(s.source_fixes[mode]) if mode in s.source_fixes else None
             self.add_log(f"[{s.user_profile['student_id']}] Location source -> {mode}")
-            self._save_persisted_locked()
+            self._db_upsert_student_locked(s)
 
     def update_profile(
         self, client_id: str, student_name: str, student_id: str, note: str
@@ -356,7 +540,7 @@ class SchoolHub:
             self.add_log(
                 f"[{s.user_profile['student_id']}] Updated profile: {s.user_profile['student_name']}"
             )
-            self._save_persisted_locked()
+            self._db_upsert_student_locked(s)
 
     def update_live_fix(
         self,
@@ -389,7 +573,7 @@ class SchoolHub:
                 self.add_log(
                     f"[{s.user_profile['student_id']} / {s.user_profile['student_name']}] Live GPS via {source}: {lat:.6f}, {lon:.6f}"
                 )
-            self._save_persisted_locked()
+            self._db_upsert_student_locked(s)
 
     def push_admin_alert_locked(
         self,
@@ -407,7 +591,7 @@ class SchoolHub:
             else None
         )
         entry = {
-            "id": self._next_alert_id,
+            "id": 0,
             "client_id": student.client_id,
             "time": time.strftime("%H:%M:%S"),
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -425,11 +609,7 @@ class SchoolHub:
             "source": source,
             "acknowledged": False,
         }
-        self._next_alert_id += 1
-        self.admin_alerts.insert(0, entry)
-        if len(self.admin_alerts) > 100:
-            self.admin_alerts = self.admin_alerts[:100]
-        self._save_persisted_locked()
+        self._db_insert_alert_locked(entry)
 
     def press_button(self, client_id: str, duration_ms: int) -> str:
         with self.lock:
@@ -564,6 +744,12 @@ class SchoolHub:
             for item in self.admin_alerts:
                 if item.get("client_id") == s.client_id and item["status"] == "ACTIVE":
                     item["status"] = "CANCELLED"
+            if self._db:
+                self._db.execute(
+                    "UPDATE admin_alerts SET status = 'CANCELLED' WHERE client_id = ? AND status = 'ACTIVE'",
+                    (s.client_id,),
+                )
+                self._db.commit()
             fix_snapshot = dict(s.last_known_fix) if s.last_known_fix else None
             self.push_admin_alert_locked(s, "CANCELLED", cancel_msg, fix_snapshot, source="Device")
             s.state = "IDLE"
@@ -579,10 +765,15 @@ class SchoolHub:
                     item["acknowledged"] = True
                     if item["status"] == "ACTIVE":
                         item["status"] = "ACKNOWLEDGED"
+                    if self._db:
+                        self._db.execute(
+                            "UPDATE admin_alerts SET acknowledged = 1, status = ? WHERE id = ?",
+                            (item["status"], alert_id),
+                        )
+                        self._db.commit()
                     self.add_log(
                         f"[ADMIN] Alert #{alert_id} ({item.get('student_id', '')}) acknowledged"
                     )
-                    self._save_persisted_locked()
                     return True
         return False
 
@@ -591,12 +782,19 @@ class SchoolHub:
             self.admin_alerts = [
                 a for a in self.admin_alerts if a["status"] == "ACTIVE" and not a["acknowledged"]
             ]
+            if self._db:
+                self._db.execute(
+                    "DELETE FROM admin_alerts WHERE NOT (status = 'ACTIVE' AND acknowledged = 0)"
+                )
+                self._db.commit()
             self.add_log("[ADMIN] Cleared resolved/acknowledged alerts")
-            self._save_persisted_locked()
 
     def clear_logs(self) -> None:
         with self.lock:
             self.logs.clear()
+            if self._db:
+                self._db.execute("DELETE FROM device_logs")
+                self._db.commit()
 
     def create_student(self, student_name: str, student_id: str, note: str = "") -> str:
         with self.lock:
@@ -610,10 +808,10 @@ class SchoolHub:
                 s.user_profile["student_id"] = student_id.strip()
             s.user_profile["note"] = note.strip()
             self.students[cid] = s
+            self._db_upsert_student_locked(s)
             self.add_log(
                 f"[ADMIN] Added student {s.user_profile['student_name']} ({s.user_profile['student_id']}) [{cid}]"
             )
-            self._save_persisted_locked()
             return cid
 
     def remove_student(self, target_client_id: str) -> bool:
@@ -624,10 +822,10 @@ class SchoolHub:
                 return False
             s.cancel_flag = True
             s.buzzer_on = False
+            self._db_delete_student_locked(cid)
             self.add_log(
                 f"[ADMIN] Removed student {s.user_profile['student_name']} ({s.user_profile['student_id']}) [{cid}]"
             )
-            self._save_persisted_locked()
             return True
 
     def snapshot(
